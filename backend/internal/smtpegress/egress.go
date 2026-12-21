@@ -70,19 +70,32 @@ func New(config Config) (*Handler, error) {
 	return &Handler{token: sha256.Sum256([]byte(token)), dial: dialer.DialContext, slots: make(chan struct{}, 16)}, nil
 }
 
-func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// BasicAuth parses Authorization, so copy only this explicitly selected
-	// proxy header; nothing from this request is forwarded to Apple.
+// authorized reports whether the request carries the deployment token as
+// the "smtp" proxy user. BasicAuth parses Authorization, so copy only this
+// explicitly selected proxy header; nothing from this request is forwarded
+// to Apple.
+func (h *Handler) authorized(r *http.Request) bool {
 	auth := &http.Request{Header: make(http.Header)}
 	auth.Header.Set("Authorization", r.Header.Get("Proxy-Authorization"))
 	user, password, ok := auth.BasicAuth()
 	sum := sha256.Sum256([]byte(password))
-	if !ok || user != "smtp" || subtle.ConstantTimeCompare(sum[:], h.token[:]) != 1 {
+	return ok && user == "smtp" && subtle.ConstantTimeCompare(sum[:], h.token[:]) == 1
+}
+
+// allowedDestination is the single-destination allowlist: a bare CONNECT to
+// Target with no path, query, or request body framing.
+func allowedDestination(r *http.Request) bool {
+	return r.Method == http.MethodConnect && r.Host == Target && r.URL.Host == Target &&
+		r.URL.Path == "" && r.URL.RawQuery == "" && r.ContentLength <= 0 && len(r.TransferEncoding) == 0
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !h.authorized(r) {
 		w.Header().Set("Proxy-Authenticate", `Basic realm="iCloudSpace SMTP"`)
 		http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
 		return
 	}
-	if r.Method != http.MethodConnect || r.Host != Target || r.URL.Host != Target || r.URL.Path != "" || r.URL.RawQuery != "" || r.ContentLength > 0 || len(r.TransferEncoding) != 0 {
+	if !allowedDestination(r) {
 		http.Error(w, "destination not allowed", http.StatusForbidden)
 		return
 	}

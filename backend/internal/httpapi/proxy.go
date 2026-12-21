@@ -44,29 +44,37 @@ func (a *ManagementAuth) requestSource(r *http.Request) requestSource {
 	if forwarded, ok := oneHeader(r, "X-Forwarded-Host"); ok && validAuthority(forwarded) {
 		result.host = forwarded
 	}
-	// Start at the real peer and walk from the nearest hop. A client-provided
-	// leftmost value never overrides the first untrusted hop in that chain.
+	result.address = a.forwardedAddress(r, address)
+	return result
+}
+
+// forwardedAddress resolves the client address behind a trusted proxy peer.
+// X-Real-IP applies only when no X-Forwarded-For header is present at all;
+// otherwise the chain is walked from the nearest hop, starting at the real
+// peer, so a client-provided leftmost value never overrides the first
+// untrusted hop. A malformed hop resets the result to the peer.
+func (a *ManagementAuth) forwardedAddress(r *http.Request, peer netip.Addr) netip.Addr {
+	address := peer
 	forwarded, ok := oneHeader(r, "X-Forwarded-For")
 	if len(r.Header.Values("X-Forwarded-For")) == 0 {
 		if value, present := oneHeader(r, "X-Real-IP"); present {
 			if realIP, err := netip.ParseAddr(value); err == nil {
-				result.address = realIP.Unmap()
+				address = realIP.Unmap()
 			}
 		}
-		return result
+		return address
 	}
 	if ok && len(forwarded) <= 4096 {
 		chain := strings.Split(forwarded, ",")
-		for i := len(chain) - 1; i >= 0 && a.trusted(result.address); i-- {
+		for i := len(chain) - 1; i >= 0 && a.trusted(address); i-- {
 			next, err := netip.ParseAddr(strings.TrimSpace(chain[i]))
 			if err != nil {
-				result.address = address
-				break
+				return peer
 			}
-			result.address = next.Unmap()
+			address = next.Unmap()
 		}
 	}
-	return result
+	return address
 }
 
 func oneHeader(r *http.Request, name string) (string, bool) {

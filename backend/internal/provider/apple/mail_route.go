@@ -63,21 +63,12 @@ func (c *Client) MailResolveRoute(ctx context.Context, relay string) (HMEMailRou
 		}
 		return HMEMailRoute{}, receipt, err
 	}
-	if response.status == 401 || response.status == 403 || response.status == 421 || response.status == 450 || response.status == 429 {
-		kind := AuthenticationRequired
-		if response.status == 429 {
-			kind = RateLimited
-		}
+	if kind, rejected := rejectedRouteKind(response.status); rejected {
 		return HMEMailRoute{}, MailReceipt{Outcome: "rejected", Matched: true}, &Error{Kind: kind, Operation: "mail_route", Status: response.status}
 	}
 	raw, err := decodeHME("mail_route", response, true)
 	if err != nil {
-		receipt.Outcome = "unknown"
-		if response.status >= 400 && response.status < 500 || !isUnknown(err) {
-			receipt.Outcome = "rejected"
-			receipt.Matched = true
-		}
-		return HMEMailRoute{}, receipt, err
+		return HMEMailRoute{}, routeReceiptAfterDecodeFailure(response.status, err), err
 	}
 	var value struct {
 		HME *HMEMailRoute `json:"hme"`
@@ -90,3 +81,30 @@ func (c *Client) MailResolveRoute(ctx context.Context, relay string) (HMEMailRou
 }
 
 func isUnknown(err error) bool { e, ok := err.(*Error); return ok && e.Unknown }
+
+// rejectedRouteKind classifies the statuses that definitively reject the
+// fetchOrRegister mutation before its envelope is even decoded: the request
+// was refused, so the outcome is rejected (never unknown, never replayed as
+// if it might have registered).
+func rejectedRouteKind(status int) (ErrorKind, bool) {
+	switch status {
+	case 429:
+		return RateLimited, true
+	case 401, 403, 421, 450:
+		return AuthenticationRequired, true
+	default:
+		return "", false
+	}
+}
+
+// routeReceiptAfterDecodeFailure preserves the mail tri-state for an
+// undecodable response: a client error or a definitively-known failure is a
+// rejection, but an ambiguous server-side failure stays unknown so callers
+// query rather than auto-retry the mutation. The receipt stays matched to
+// the attempted relay in both cases.
+func routeReceiptAfterDecodeFailure(status int, err error) MailReceipt {
+	if status >= 400 && status < 500 || !isUnknown(err) {
+		return MailReceipt{Outcome: "rejected", Matched: true}
+	}
+	return MailReceipt{Outcome: "unknown", Matched: true}
+}

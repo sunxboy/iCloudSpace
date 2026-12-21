@@ -30,7 +30,7 @@ type Service struct {
 }
 
 func New(ctx context.Context, db *sql.DB, installation string, files *blobstore.Store, guards *sourceguard.Registry, options Options) (*Service, error) {
-	if db == nil || files == nil || guards == nil || installation == "" || len(installation) > 256 || strings.ContainsAny(installation, "\r\n\x00") || options.CapacityBytes < 0 || options.BatchSize < 0 || options.BatchSize > 128 || options.Interval < 0 {
+	if !validNewArguments(db, installation, files, guards, options) {
 		return nil, ErrInvalid
 	}
 	if pgschema.Check(ctx, db) != nil {
@@ -40,6 +40,19 @@ func New(ctx context.Context, db *sql.DB, installation string, files *blobstore.
 	if db.QueryRowContext(ctx, `SELECT installation_id FROM space.installation WHERE singleton`).Scan(&actual) != nil || actual != installation {
 		return nil, ErrInvalid
 	}
+	return &Service{db: db, installation: installation, files: files, guards: guards, options: normalizeOptions(options), worker: make(chan struct{}, 1), commit: (*sql.Tx).Commit}, nil
+}
+
+// validNewArguments is the constructor's fail-fast contract: every dependency
+// present, a bounded single-line installation identity, and option values
+// inside their documented ranges (zero selects the default).
+func validNewArguments(db *sql.DB, installation string, files *blobstore.Store, guards *sourceguard.Registry, options Options) bool {
+	return db != nil && files != nil && guards != nil && installation != "" && len(installation) <= 256 && !strings.ContainsAny(installation, "\r\n\x00") && options.CapacityBytes >= 0 && options.BatchSize >= 0 && options.BatchSize <= 128 && options.Interval >= 0
+}
+
+// normalizeOptions fills zero-valued options with their defaults; explicit
+// values pass through unchanged.
+func normalizeOptions(options Options) Options {
 	if options.CapacityBytes == 0 {
 		options.CapacityBytes = DefaultCapacityBytes
 	}
@@ -52,7 +65,7 @@ func New(ctx context.Context, db *sql.DB, installation string, files *blobstore.
 	if options.Clock == nil {
 		options.Clock = func() int64 { return time.Now().UnixNano() }
 	}
-	return &Service{db: db, installation: installation, files: files, guards: guards, options: options, worker: make(chan struct{}, 1), commit: (*sql.Tx).Commit}, nil
+	return options
 }
 func storage(ctx context.Context) error {
 	if e := ctx.Err(); e != nil {

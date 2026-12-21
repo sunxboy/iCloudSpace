@@ -73,23 +73,36 @@ function nullableInstant(value: unknown): string | null { return value === null 
 const outcomes = ['succeeded', 'degraded', 'failed', 'cancelled', 'superseded', 'unknown'] as const
 function outcome(value: unknown): SyncOutcome | null { return value === null ? null : choice(value, outcomes) }
 
+function decodeSyncFrontier(value: unknown): SyncFrontier | null {
+  if (value === null) return null
+  const f = syncObject(value)
+  const frontier: SyncFrontier = { uid_validity: uid(f.uid_validity), captured_upper: uid(f.captured_upper, true), committed: uid(f.committed, true), backfill: null }
+  if (BigInt(frontier.committed) > BigInt(frontier.captured_upper)) throw new ContractError('sync_frontier')
+  if (f.backfill !== null) {
+    const b = syncObject(f.backfill)
+    frontier.backfill = { address_id: decodeIdentifier(b.address_id), scan_epoch: decodeIdentifier(b.scan_epoch),
+      uid_validity: uid(b.uid_validity), captured_upper: uid(b.captured_upper, true), committed: uid(b.committed, true) }
+    if (frontier.committed !== frontier.captured_upper || frontier.backfill.uid_validity !== frontier.uid_validity ||
+      BigInt(frontier.backfill.captured_upper) > BigInt(frontier.captured_upper) || BigInt(frontier.backfill.committed) > BigInt(frontier.backfill.captured_upper)) throw new ContractError('sync_backfill')
+  }
+  return frontier
+}
+
+/** Cross-field coherence: finished rounds carry outcome+finish time,
+ * unfinished rounds carry neither (except an unknown outcome), attempt
+ * counters nest, and public rounds never run the directory phase. */
+function assertSyncProgressCoherent(result: SyncProgress): void {
+  if ((result.state === 'finished') !== (result.outcome !== null && result.finished_at !== null) ||
+    (result.state !== 'finished' && (result.finished_at !== null || result.outcome !== null && result.outcome !== 'unknown')) ||
+    BigInt(result.failed_attempts) > BigInt(result.attempts) || BigInt(result.retries) > BigInt(result.failed_attempts) ||
+    (result.trigger === 'public' && result.phase === 'directory')) throw new ContractError('sync_progress_state')
+}
+
 export function decodeSyncProgress(value: unknown): SyncProgress {
   const p = syncObject(value), s = syncObject(p.source), c = syncObject(p.counters)
   const source: SyncScope = { source_id: decodeIdentifier(s.source_id), revision: decodeIdentifier(s.revision), generation: decodeIdentifier(s.generation),
     credential_generation: decodeIdentifier(s.credential_generation), configuration_revision: decodeIdentifier(s.configuration_revision) }
-  let frontier: SyncFrontier | null = null
-  if (p.frontier !== null) {
-    const f = syncObject(p.frontier)
-    frontier = { uid_validity: uid(f.uid_validity), captured_upper: uid(f.captured_upper, true), committed: uid(f.committed, true), backfill: null }
-    if (BigInt(frontier.committed) > BigInt(frontier.captured_upper)) throw new ContractError('sync_frontier')
-    if (f.backfill !== null) {
-      const b = syncObject(f.backfill)
-      frontier.backfill = { address_id: decodeIdentifier(b.address_id), scan_epoch: decodeIdentifier(b.scan_epoch),
-        uid_validity: uid(b.uid_validity), captured_upper: uid(b.captured_upper, true), committed: uid(b.committed, true) }
-      if (frontier.committed !== frontier.captured_upper || frontier.backfill.uid_validity !== frontier.uid_validity ||
-        BigInt(frontier.backfill.captured_upper) > BigInt(frontier.captured_upper) || BigInt(frontier.backfill.committed) > BigInt(frontier.backfill.captured_upper)) throw new ContractError('sync_backfill')
-    }
-  }
+  const frontier = decodeSyncFrontier(p.frontier)
   const result: SyncProgress = {
     source, round_id: syncRoundID(p.round_id), trigger: choice(p.trigger, ['automatic', 'manual', 'public'] as const),
     phase: choice(p.phase, ['directory', 'mail', 'finalize', 'resolve'] as const), state: choice(p.state, ['queued', 'running', 'waiting', 'finished'] as const), outcome: outcome(p.outcome),
@@ -99,10 +112,7 @@ export function decodeSyncProgress(value: unknown): SyncProgress {
     recovered: boolean(p.recovered), error_code: code(p.error_code), directory_error_code: code(p.directory_error_code),
     frontier, counters: { discovered: count(c.discovered), archived: count(c.archived), links: count(c.links), bytes: count(c.bytes) }, waiting_manual: boolean(p.waiting_manual),
   }
-  if ((result.state === 'finished') !== (result.outcome !== null && result.finished_at !== null) ||
-    (result.state !== 'finished' && (result.finished_at !== null || result.outcome !== null && result.outcome !== 'unknown')) ||
-    BigInt(result.failed_attempts) > BigInt(result.attempts) || BigInt(result.retries) > BigInt(result.failed_attempts) ||
-    (result.trigger === 'public' && result.phase === 'directory')) throw new ContractError('sync_progress_state')
+  assertSyncProgressCoherent(result)
   return result
 }
 export function decodeSynchronization(value: unknown): Synchronization {

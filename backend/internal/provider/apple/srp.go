@@ -68,6 +68,29 @@ func passwordMaterial(password string, salt []byte, iterations int, protocol str
 	return pbkdf2.Key(input, salt, iterations, 32, sha256.New), nil
 }
 
+// decodeSRPChallenge validates and decodes the wire challenge: bounded
+// fields, strict base64, and a server public value inside (0, n). It performs
+// no password work, so malformed challenges are rejected before PBKDF2 runs.
+func decodeSRPChallenge(challenge srpChallenge) (salt []byte, serverPublic *big.Int, err error) {
+	if len(challenge.Salt) > 2048 || len(challenge.ServerPublic) > 344 || !field(challenge.Continuation, 32768, true) {
+		return nil, nil, invalid("srp_challenge")
+	}
+	salt, err = base64.StdEncoding.Strict().DecodeString(challenge.Salt)
+	if err != nil {
+		return nil, nil, invalid("srp_challenge")
+	}
+	encodedB, err := base64.StdEncoding.Strict().DecodeString(challenge.ServerPublic)
+	if err != nil || len(encodedB) == 0 || len(encodedB) > 256 {
+		return nil, nil, invalid("srp_challenge")
+	}
+	n, _ := srpGroup()
+	serverPublic = new(big.Int).SetBytes(encodedB)
+	if serverPublic.Sign() == 0 || serverPublic.Cmp(n) >= 0 {
+		return nil, nil, invalid("srp_challenge")
+	}
+	return salt, serverPublic, nil
+}
+
 // proof applies the SRP-6a equations. math/big modular exponentiation is not a
 // constant-time primitive; this TLS-only network adapter makes no local side-
 // channel resistance claim. No alternate/custom group is accepted.
@@ -75,22 +98,11 @@ func (a *srpAttempt) proof(ctx context.Context, identity, password string, chall
 	if err := ctx.Err(); err != nil {
 		return "", "", networkError("srp_challenge", err, false, false)
 	}
-	if len(challenge.Salt) > 2048 || len(challenge.ServerPublic) > 344 || !field(challenge.Continuation, 32768, true) {
-		return "", "", invalid("srp_challenge")
-	}
-	salt, err := base64.StdEncoding.Strict().DecodeString(challenge.Salt)
+	salt, b, err := decodeSRPChallenge(challenge)
 	if err != nil {
-		return "", "", invalid("srp_challenge")
-	}
-	encodedB, err := base64.StdEncoding.Strict().DecodeString(challenge.ServerPublic)
-	if err != nil || len(encodedB) == 0 || len(encodedB) > 256 {
-		return "", "", invalid("srp_challenge")
+		return "", "", err
 	}
 	n, g := srpGroup()
-	b := new(big.Int).SetBytes(encodedB)
-	if b.Sign() == 0 || b.Cmp(n) >= 0 {
-		return "", "", invalid("srp_challenge")
-	}
 	material, err := passwordMaterial(password, salt, challenge.Iterations, challenge.Protocol)
 	if err != nil {
 		return "", "", err

@@ -17,17 +17,22 @@ export function DialogPortal(props: React.ComponentProps<typeof DialogPrimitive.
 export function DialogOverlay({ className, ...props }: React.ComponentProps<typeof DialogPrimitive.Overlay>) { return <DialogPrimitive.Overlay data-slot="dialog-overlay" className={cn('fixed inset-0 z-[100] bg-black/50', className)} {...props} /> }
 
 type DialogContentProps = React.ComponentProps<typeof DialogPrimitive.Content> & { showCloseButton?: boolean }
+
+/** A quick reopen reuses the exiting node, so Radix's mount autofocus does
+ * not fire again. Restore a safe focus target when the node becomes live. */
+function useRestoreFocusOnReopen(present: boolean, surface: React.RefObject<HTMLDivElement | null>) {
+  const wasExiting = React.useRef(false)
+  React.useEffect(() => {
+    if (present && wasExiting.current && !surface.current?.contains(document.activeElement)) surface.current?.focus()
+    wasExiting.current = !present
+  }, [present, surface])
+}
+
 function DialogSurface({ className, children, showCloseButton = true, ...props }: DialogContentProps) {
   const present = useIsPresent()
   const reduced = useReducedMotion()
   const surface = React.useRef<HTMLDivElement>(null)
-  const wasExiting = React.useRef(false)
-  React.useEffect(() => {
-    // A quick reopen reuses the exiting node, so Radix's mount autofocus does
-    // not fire again. Restore a safe focus target when the node becomes live.
-    if (present && wasExiting.current && !surface.current?.contains(document.activeElement)) surface.current?.focus()
-    wasExiting.current = !present
-  }, [present])
+  useRestoreFocusOnReopen(present, surface)
   const transition = { duration: reduced ? 0 : motionTiming.panel, ease: motionEase }
   // Fixed dialogs enter/exit explicitly. Layout projection would measure and
   // reset their transform again on unrelated background list polls.

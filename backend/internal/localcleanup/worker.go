@@ -15,23 +15,9 @@ func (s *Service) Step(ctx context.Context) (Progress, error) {
 		return result, ErrBusy
 	}
 	defer s.worker.Store(false)
-	rows, e := s.db.QueryContext(ctx, `SELECT `+objectColumns+` FROM space.local_cleanup_objects WHERE state IN ('ready','protected','needs_review') ORDER BY updated_at,operation_key,object_key,publication_generation LIMIT $1`, s.options.BatchSize)
+	page, e := s.loadPage(ctx)
 	if e != nil {
-		return result, storage(ctx)
-	}
-	var page []object
-	for rows.Next() {
-		o, e := scanObject(rows)
-		if e != nil {
-			rows.Close()
-			return result, storage(ctx)
-		}
-		page = append(page, o)
-	}
-	e = rows.Err()
-	rows.Close()
-	if e != nil {
-		return result, storage(ctx)
+		return result, e
 	}
 	for _, o := range page {
 		state, e := s.process(ctx, o)
@@ -60,6 +46,31 @@ func (s *Service) Step(ctx context.Context) (Progress, error) {
 		return result, e
 	}
 	return result, nil
+}
+
+// loadPage reads one bounded batch of cleanup objects still needing work,
+// oldest first. The page is fully materialized before processing so no
+// cursor is held while objects are collected or recorded.
+func (s *Service) loadPage(ctx context.Context) ([]object, error) {
+	rows, e := s.db.QueryContext(ctx, `SELECT `+objectColumns+` FROM space.local_cleanup_objects WHERE state IN ('ready','protected','needs_review') ORDER BY updated_at,operation_key,object_key,publication_generation LIMIT $1`, s.options.BatchSize)
+	if e != nil {
+		return nil, storage(ctx)
+	}
+	var page []object
+	for rows.Next() {
+		o, e := scanObject(rows)
+		if e != nil {
+			rows.Close()
+			return nil, storage(ctx)
+		}
+		page = append(page, o)
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil {
+		return nil, storage(ctx)
+	}
+	return page, nil
 }
 func (s *Service) finishPage(ctx context.Context) error {
 	rows, e := s.db.QueryContext(ctx, `SELECT operation_key,source_id,kind FROM space.local_cleanup_operations WHERE state<>'complete' ORDER BY updated_at,operation_key LIMIT $1`, s.options.BatchSize)

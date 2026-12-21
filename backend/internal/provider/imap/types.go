@@ -144,40 +144,60 @@ func diagnostic(stage string, err error) error {
 	if errors.As(err, &typed) {
 		return err
 	}
-	e := &Error{Stage: stage, Kind: KindCommand}
+	e := &Error{Stage: stage, Kind: KindCommand, Code: protocolDiagnosticCode(err)}
+	e.Kind, e.cause = classifyDiagnostic(stage, err)
+	return e
+}
+
+// protocolDiagnosticCode surfaces only known protocol labels; response
+// text and arbitrary extension response codes are never diagnostic
+// material.
+func protocolDiagnosticCode(err error) string {
 	var response *protocol.Error
-	if errors.As(err, &response) {
-		// Only known protocol labels leave this boundary; response text and
-		// arbitrary extension response codes are never diagnostic material.
-		switch response.Code {
-		case protocol.ResponseCodeUnavailable, protocol.ResponseCodeAuthenticationFailed, protocol.ResponseCodeAuthorizationFailed, protocol.ResponseCodeNoPerm, protocol.ResponseCodeNonExistent, protocol.ResponseCodeLimit, protocol.ResponseCodeOverQuota, protocol.ResponseCodeCorruption, protocol.ResponseCodeServerBug, protocol.ResponseCodeClientBug:
-			e.Code = string(response.Code)
-		}
+	if !errors.As(err, &response) {
+		return ""
 	}
+	switch response.Code {
+	case protocol.ResponseCodeUnavailable, protocol.ResponseCodeAuthenticationFailed, protocol.ResponseCodeAuthorizationFailed, protocol.ResponseCodeNoPerm, protocol.ResponseCodeNonExistent, protocol.ResponseCodeLimit, protocol.ResponseCodeOverQuota, protocol.ResponseCodeCorruption, protocol.ResponseCodeServerBug, protocol.ResponseCodeClientBug:
+		return string(response.Code)
+	}
+	return ""
+}
+
+// classifyDiagnostic maps an upstream failure to its safe kind. Only
+// context errors and local sentinels are retained as the cause.
+func classifyDiagnostic(stage string, err error) (ErrorKind, error) {
 	switch {
 	case errors.Is(err, context.Canceled):
-		e.Kind, e.cause = KindCanceled, context.Canceled
+		return KindCanceled, context.Canceled
 	case errors.Is(err, context.DeadlineExceeded):
-		e.Kind, e.cause = KindTimeout, context.DeadlineExceeded
+		return KindTimeout, context.DeadlineExceeded
 	case errors.Is(err, ErrGenerationChanged), errors.Is(err, ErrIncomplete), errors.Is(err, ErrTooLarge), errors.Is(err, ErrNotFound):
-		e.Kind, e.cause = KindProtocol, err
+		return KindProtocol, err
 	default:
-		var dns *net.DNSError
-		var network net.Error
-		switch {
-		case errors.As(err, &dns):
-			e.Kind = KindDNS
-		case errors.As(err, &network) && network.Timeout():
-			e.Kind = KindTimeout
-		case stage == "connect":
-			e.Kind = KindConnect
-		case stage == "tls":
-			e.Kind = KindTLS
-		case stage == "login":
-			e.Kind = KindAuth
-		case errors.Is(err, io.EOF), errors.Is(err, net.ErrClosed):
-			e.Kind = KindConnect
-		}
+		return transportDiagnosticKind(stage, err), nil
 	}
-	return e
+}
+
+// transportDiagnosticKind classifies failures with no safe sentinel:
+// DNS and network timeouts first, then the stage that was running, then
+// a dropped connection.
+func transportDiagnosticKind(stage string, err error) ErrorKind {
+	var dns *net.DNSError
+	var network net.Error
+	switch {
+	case errors.As(err, &dns):
+		return KindDNS
+	case errors.As(err, &network) && network.Timeout():
+		return KindTimeout
+	case stage == "connect":
+		return KindConnect
+	case stage == "tls":
+		return KindTLS
+	case stage == "login":
+		return KindAuth
+	case errors.Is(err, io.EOF), errors.Is(err, net.ErrClosed):
+		return KindConnect
+	}
+	return KindCommand
 }

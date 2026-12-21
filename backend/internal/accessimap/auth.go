@@ -21,11 +21,10 @@ func parseXOAUTH2(response []byte) (string, string, error) {
 	var user, token string
 	seen := make(map[string]bool, 4)
 	for _, field := range bytes.Split(response[:len(response)-2], []byte{1}) {
-		key, value, ok := strings.Cut(string(field), "=")
-		if !ok || seen[key] || strings.ContainsAny(value, "\x00\r\n\x7f") {
-			return "", "", imapserver.ErrAuthFailed
+		key, value, err := parseXOAUTH2Field(field, seen)
+		if err != nil {
+			return "", "", err
 		}
-		seen[key] = true
 		switch key {
 		case "user":
 			user = value
@@ -39,10 +38,28 @@ func parseXOAUTH2(response []byte) (string, string, error) {
 			return "", "", imapserver.ErrAuthFailed
 		}
 	}
-	if user == "" || len(user) > 320 || token == "" || strings.ContainsAny(token, " \t") {
+	if !validXOAUTH2Identity(user, token) {
 		return "", "", imapserver.ErrAuthFailed
 	}
 	return user, token, nil
+}
+
+// parseXOAUTH2Field splits one key=value field, rejecting a missing
+// separator, a repeated key, and control bytes in the value. Accepted keys
+// are recorded in seen.
+func parseXOAUTH2Field(field []byte, seen map[string]bool) (string, string, error) {
+	key, value, ok := strings.Cut(string(field), "=")
+	if !ok || seen[key] || strings.ContainsAny(value, "\x00\r\n\x7f") {
+		return "", "", imapserver.ErrAuthFailed
+	}
+	seen[key] = true
+	return key, value, nil
+}
+
+// validXOAUTH2Identity checks the assembled identity: a bounded nonempty
+// user and a nonempty, whitespace-free bearer token.
+func validXOAUTH2Identity(user, token string) bool {
+	return user != "" && len(user) <= 320 && token != "" && !strings.ContainsAny(token, " \t")
 }
 
 type xoauth2Exchange struct {

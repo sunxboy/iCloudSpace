@@ -10,7 +10,7 @@ func (o *operation) ResolveRoute(ctx context.Context, route mailout.Route, refer
 	defer o.mu.Unlock()
 	notSent := mailout.RouteReceipt{Outcome: mailout.NotSent, Matched: true}
 	proof, ok := o.references[referenceID(reference)]
-	if o.routeAttempted || !ok || proof.reference != reference || !o.validRoute(route) || !same(proof.from, route.ProviderFrom) {
+	if !o.routeReferenceMatches(route, reference, proof, ok) {
 		return notSent, mailout.ErrReference
 	}
 	client, err := o.client()
@@ -33,4 +33,12 @@ func (o *operation) ResolveRoute(ctx context.Context, route mailout.Route, refer
 		}
 	}
 	return observed, o.checkpoint(ctx, err)
+}
+
+// routeReferenceMatches is the ResolveRoute guard: a single attempt, a known
+// reference proof identical to the supplied reference, a still-valid route,
+// and a proof whose From matches the route's provider From. Checks keep
+// their original short-circuit order.
+func (o *operation) routeReferenceMatches(route mailout.Route, reference mailout.Reference, proof referenceProof, found bool) bool {
+	return !o.routeAttempted && found && proof.reference == reference && o.validRoute(route) && same(proof.from, route.ProviderFrom)
 }

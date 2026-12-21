@@ -100,14 +100,7 @@ func Prepare(draft content.Draft) (*content.Prepared, error) {
 	if !utf8.ValidString(subject) || subject == "" || len(subject) > 998 || strings.IndexFunc(subject, unicode.IsControl) >= 0 {
 		return nil, errors.New("invalid subject")
 	}
-	var input []MailAttachment
-	if len(draft.Attachments) != 0 {
-		input = make([]MailAttachment, len(draft.Attachments))
-		for i, file := range draft.Attachments {
-			input[i] = MailAttachment{Filename: file.Filename, ContentType: file.MediaType, Data: file.Bytes, ContentID: file.ContentID}
-		}
-	}
-	files, err := normalizeMailAttachments(input)
+	files, err := normalizeMailAttachments(mailAttachmentsFromDraft(draft.Attachments))
 	if err != nil {
 		return nil, err
 	}
@@ -128,9 +121,31 @@ func Prepare(draft content.Draft) (*content.Prepared, error) {
 		return nil, err
 	}
 	out := &content.Prepared{To: content.Mailbox{Address: to}, Subject: subject, Body: content.RenderedBody{Text: body.Text, HTML: body.HTML}}
-	for _, file := range files {
-		// bytes.Clone preserves the nil-versus-empty distinction.
-		out.Attachments = append(out.Attachments, content.DraftAttachment{Filename: file.Filename, MediaType: file.ContentType, ContentID: file.ContentID, Inline: file.ContentID != "", Bytes: bytes.Clone(file.Data)})
-	}
+	out.Attachments = preparedAttachments(files)
 	return out, nil
+}
+
+// mailAttachmentsFromDraft adapts draft attachments to the mail-attachment
+// shape normalizeMailAttachments validates. No attachments stays nil.
+func mailAttachmentsFromDraft(attachments []content.DraftAttachment) []MailAttachment {
+	if len(attachments) == 0 {
+		return nil
+	}
+	input := make([]MailAttachment, len(attachments))
+	for i, file := range attachments {
+		input[i] = MailAttachment{Filename: file.Filename, ContentType: file.MediaType, Data: file.Bytes, ContentID: file.ContentID}
+	}
+	return input
+}
+
+// preparedAttachments converts validated mail attachments back to draft
+// attachments for the prepared message. A ContentID selects inline
+// disposition; bytes are cloned so the prepared message owns its data
+// (bytes.Clone preserves the nil-versus-empty distinction).
+func preparedAttachments(files []MailAttachment) []content.DraftAttachment {
+	var attachments []content.DraftAttachment
+	for _, file := range files {
+		attachments = append(attachments, content.DraftAttachment{Filename: file.Filename, MediaType: file.ContentType, ContentID: file.ContentID, Inline: file.ContentID != "", Bytes: bytes.Clone(file.Data)})
+	}
+	return attachments
 }

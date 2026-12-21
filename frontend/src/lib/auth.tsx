@@ -24,6 +24,21 @@ export function loginNoticeMessage({ notice = '' }: { notice?: string }): string
   }
 }
 
+const sessionNotices = ['password_changed', 'credentials_rotated', 'credentials_changed', 'rotation_status_unknown'] as const
+type SessionNotice = typeof sessionNotices[number]
+
+/** URL notices that mean the stored session must be dropped before login. */
+function isSessionNotice(notice: string | null): notice is SessionNotice {
+  return sessionNotices.includes(notice as SessionNotice)
+}
+
+/** Only same-site paths survive as a post-login redirect; anything else
+ * (absolute, protocol-relative, or back to /login) lands on /accounts. */
+function safeRedirectTarget(search: string): string {
+  const target = new URLSearchParams(search).get('redirect') || '/accounts'
+  return target.startsWith('/') && !target.startsWith('//') && !target.startsWith('/login') ? target : '/accounts'
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const { sessionModel } = useControl()
   const state = useControlSession()
@@ -31,7 +46,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const navigate = useNavigate(), location = useLocation()
   useEffect(() => {
     const notice = new URLSearchParams(window.location.search).get('notice')
-    if (notice === 'password_changed' || notice === 'credentials_rotated' || notice === 'credentials_changed' || notice === 'rotation_status_unknown') {
+    if (isSessionNotice(notice)) {
       setSessionNotice(notice)
       sessionModel.invalidate()
     }
@@ -47,8 +62,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const login = async (username: string, password: string) => {
     setSessionNotice('')
     await sessionModel.login({ username, password })
-    const target = new URLSearchParams(location.search).get('redirect') || '/accounts'
-    navigate(target.startsWith('/') && !target.startsWith('//') && !target.startsWith('/login') ? target : '/accounts', { replace: true })
+    navigate(safeRedirectTarget(location.search), { replace: true })
   }
   const logout = async () => { setSessionNotice(''); await sessionModel.logout(); navigate('/login', { replace: true }) }
   const session = state.phase === 'authenticated' && state.operator ? { username: state.operator.username, expiresAt: state.expires_at } : null

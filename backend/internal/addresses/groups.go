@@ -142,9 +142,10 @@ func (s *Service) DeleteGroup(ctx context.Context, id, revision int64) error {
 	return commit(tx)
 }
 
-// Move validates the whole selection before writing. Global groups may span
-// sources; only selected address identities/revisions are changed.
-func (s *Service) Move(ctx context.Context, selection []Selection, groupID *int64) ([]Metadata, error) {
+// validateMoveSelection checks the whole selection before any writing and
+// returns it sorted by ID on a copy, so the caller's slice is untouched and
+// duplicate IDs are adjacent when checked.
+func validateMoveSelection(selection []Selection, groupID *int64) ([]Selection, error) {
 	if len(selection) < 1 || len(selection) > MaximumLimit || !validID(groupID) {
 		return nil, &FieldError{"selection"}
 	}
@@ -154,6 +155,16 @@ func (s *Service) Move(ctx context.Context, selection []Selection, groupID *int6
 		if x.ID < 1 || x.ExpectedRevision < 1 || i > 0 && selection[i-1].ID == x.ID {
 			return nil, &FieldError{"selection"}
 		}
+	}
+	return selection, nil
+}
+
+// Move validates the whole selection before writing. Global groups may span
+// sources; only selected address identities/revisions are changed.
+func (s *Service) Move(ctx context.Context, selection []Selection, groupID *int64) ([]Metadata, error) {
+	selection, err := validateMoveSelection(selection, groupID)
+	if err != nil {
+		return nil, err
 	}
 	tx, err := s.begin(ctx)
 	if err != nil {

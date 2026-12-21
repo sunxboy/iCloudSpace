@@ -180,24 +180,12 @@ func (s *Service) material(ctx context.Context, reveal *addressauth.RevealScope,
 		out.Receipt.UnavailableReason = "not_committed"
 		return out, nil
 	}
-	var generation int64
-	var lifecycle string
-	var deleted, retired sql.NullInt64
-	var enabled, sourceEnabled bool
-	err := s.db.QueryRowContext(ctx, `SELECT a.auth_generation,a.lifecycle,a.deleted_at,a.enabled,m.enabled,m.retired_at FROM space.private_addresses a JOIN space.mail_sources m ON m.id=a.source_id WHERE a.source_id=$1 AND a.id=$2`, r.SourceID, r.AddressID).Scan(&generation, &lifecycle, &deleted, &enabled, &sourceEnabled, &retired)
-	if errors.Is(err, sql.ErrNoRows) {
-		out.Receipt.UnavailableReason = "deleted"
-		return out, nil
-	}
+	reason, effectiveEnabled, err := s.committedAddressState(ctx, r)
 	if err != nil {
-		return nil, storage(ctx)
+		return nil, err
 	}
-	if deleted.Valid || lifecycle != "confirmed" || retired.Valid {
-		out.Receipt.UnavailableReason = "deleted_or_retired"
-		return out, nil
-	}
-	if generation != r.Generation {
-		out.Receipt.UnavailableReason = "rotated"
+	if reason != "" {
+		out.Receipt.UnavailableReason = reason
 		return out, nil
 	}
 	pending, err := reveal.Pending(ctx, r.DeliveryKey, r.deliveryOwner)
@@ -232,6 +220,32 @@ func (s *Service) material(ctx context.Context, reveal *addressauth.RevealScope,
 	}
 	out.Bundle = &bundle
 	out.Receipt.Available = true
-	out.Receipt.EffectiveEnabled = sourceEnabled && enabled
+	out.Receipt.EffectiveEnabled = effectiveEnabled
 	return out, nil
+}
+
+// committedAddressState reports why a committed registration's address can
+// no longer materialize ("" when it still can): the address must exist, be
+// confirmed and undeleted under an unretired source, and still be at the
+// generation the registration committed. effectiveEnabled is the
+// source-and-address enabled conjunction for an available delivery.
+func (s *Service) committedAddressState(ctx context.Context, r registration) (string, bool, error) {
+	var generation int64
+	var lifecycle string
+	var deleted, retired sql.NullInt64
+	var enabled, sourceEnabled bool
+	err := s.db.QueryRowContext(ctx, `SELECT a.auth_generation,a.lifecycle,a.deleted_at,a.enabled,m.enabled,m.retired_at FROM space.private_addresses a JOIN space.mail_sources m ON m.id=a.source_id WHERE a.source_id=$1 AND a.id=$2`, r.SourceID, r.AddressID).Scan(&generation, &lifecycle, &deleted, &enabled, &sourceEnabled, &retired)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "deleted", false, nil
+	}
+	if err != nil {
+		return "", false, storage(ctx)
+	}
+	if deleted.Valid || lifecycle != "confirmed" || retired.Valid {
+		return "deleted_or_retired", false, nil
+	}
+	if generation != r.Generation {
+		return "rotated", false, nil
+	}
+	return "", sourceEnabled && enabled, nil
 }

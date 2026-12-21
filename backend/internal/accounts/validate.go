@@ -40,13 +40,22 @@ func validHost(host string) bool {
 		return false
 	}
 	for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+		if !validHostLabel(label) {
 			return false
 		}
-		for _, ch := range label {
-			if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-') {
-				return false
-			}
+	}
+	return true
+}
+
+// validHostLabel checks one DNS label: 1-63 bytes of letters, digits and
+// interior hyphens.
+func validHostLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for _, ch := range label {
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-') {
+			return false
 		}
 	}
 	return true
@@ -75,21 +84,34 @@ func normalizeInput(input CreateInput) (CreateInput, error) {
 	if err := validateCredentials(input.Credentials); err != nil {
 		return input, err
 	}
+	normalized, err := normalizeApplePrincipal(input)
+	if err != nil {
+		return input, err
+	}
+	return normalized, nil
+}
+
+// normalizeApplePrincipal enforces the kind/principal pairing: custom
+// sources carry no Apple principal, Apple kinds require one with a valid
+// Apple ID and region. The principal is normalized on a copy, so the
+// caller's value is never mutated; on error the input is returned as given.
+func normalizeApplePrincipal(input CreateInput) (CreateInput, error) {
 	if input.Kind == Custom {
 		if input.Apple != nil {
 			return input, &FieldError{"apple"}
 		}
-	} else {
-		if input.Apple == nil {
-			return input, &FieldError{"apple"}
-		}
-		principal := *input.Apple
-		if principal.AppleID, ok = normalizeAddress(principal.AppleID); !ok ||
-			(principal.Region != "global" && principal.Region != "china") {
-			return input, &FieldError{"apple"}
-		}
-		input.Apple = &principal
+		return input, nil
 	}
+	if input.Apple == nil {
+		return input, &FieldError{"apple"}
+	}
+	principal := *input.Apple
+	var ok bool
+	if principal.AppleID, ok = normalizeAddress(principal.AppleID); !ok ||
+		(principal.Region != "global" && principal.Region != "china") {
+		return input, &FieldError{"apple"}
+	}
+	input.Apple = &principal
 	return input, nil
 }
 
