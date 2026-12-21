@@ -3,66 +3,35 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 	"net/http"
-	"os"
 	"path"
 	"strings"
 	"time"
+
+	"icloudspace/internal/webassets"
 )
 
-const PublicViewerBase = "/viewer"
+const PublicViewerBase = webassets.ViewerBase
 
 // PublicViewerUI accepts built assets only. Its constructor cannot receive or
 // expose an installed management entry, a session, or an access credential.
 type PublicViewerUI struct {
-	root  *os.Root
-	index []byte
-	head  int
+	bundle *webassets.Bundle
 }
 
 func NewPublicViewerUI(directory string) (*PublicViewerUI, error) {
-	return openPublicAssets(directory, "viewer.html", PublicViewerBase)
-}
-
-func openPublicAssets(directory, filename, base string) (*PublicViewerUI, error) {
-	root, err := os.OpenRoot(directory)
+	bundle, err := webassets.OpenViewer(directory)
 	if err != nil {
 		return nil, ErrUI
 	}
-	failed := true
-	defer func() {
-		if failed {
-			root.Close()
-		}
-	}()
-	file, err := root.Open(filename)
-	if err != nil {
-		return nil, ErrUI
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
-		return nil, ErrUI
-	}
-	index, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
-	if err != nil || len(index) > 1<<20 {
-		return nil, ErrUI
-	}
-	head := uiHeadInsertion(index)
-	lower := bytes.ToLower(index)
-	if head < 0 || bytes.Contains(lower, []byte("<base")) || bytes.Contains(lower, []byte("space-runtime")) || bytes.Contains(lower, []byte("space-public-viewer")) || !uiAssetsExist(root, index, base) {
-		return nil, ErrUI
-	}
-	failed = false
-	return &PublicViewerUI{root: root, index: index, head: head}, nil
+	return &PublicViewerUI{bundle: bundle}, nil
 }
 
 func (ui *PublicViewerUI) Close() error {
-	if ui == nil || ui.root == nil {
+	if ui == nil {
 		return nil
 	}
-	return ui.root.Close()
+	return ui.bundle.Close()
 }
 func (ui *PublicViewerUI) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+PublicViewerBase+"/addresses/{address_id}", ui.page)
@@ -87,10 +56,7 @@ func (ui *PublicViewerUI) page(w http.ResponseWriter, r *http.Request) {
 		PublicMailPath string `json:"public_mail_path"`
 	}{1, decimal(id), PublicMailBase})
 	injection := []byte(`<base href="/viewer/"><script id="space-public-viewer" type="application/json">` + string(configuration) + `</script>`)
-	bound := make([]byte, 0, len(ui.index)+len(injection))
-	bound = append(bound, ui.index[:ui.head]...)
-	bound = append(bound, injection...)
-	bound = append(bound, ui.index[ui.head:]...)
+	bound := ui.bundle.Splice(injection)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	http.ServeContent(w, r, "viewer.html", time.Time{}, bytes.NewReader(bound))
 }
@@ -101,7 +67,7 @@ func (ui *PublicViewerUI) asset(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	file, err := ui.root.Open(reference)
+	file, err := ui.bundle.Open(reference)
 	if err != nil {
 		http.NotFound(w, r)
 		return

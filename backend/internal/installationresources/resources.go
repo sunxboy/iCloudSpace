@@ -12,8 +12,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"icloudspace/internal/httpapi"
 	"icloudspace/internal/installation"
+	"icloudspace/internal/webassets"
 )
 
 var ErrResources = errors.New("installationresources: certificate or built web resources rejected")
@@ -63,7 +63,8 @@ func readPEM(path string, private bool) ([]byte, error) {
 }
 
 // ValidateResources performs no database, network, directory-creation or
-// listener operation. Web checking uses the same concrete UI loader as serve.
+// listener operation. Web checking uses the same concrete UI loader as
+// serve, via the shared webassets package.
 func ValidateResources(process installation.Process, settings installation.Settings) error {
 	if _, err := process.Budgets(); err != nil {
 		return ErrResources
@@ -77,25 +78,7 @@ func ValidateResources(process installation.Process, settings installation.Setti
 	if _, err := Certificate(settings); err != nil {
 		return err
 	}
-	ui, err := httpapi.NewManagementUI(process.WebDirectory, settings.ManagementPath)
-	if err != nil {
-		return ErrResources
-	}
-	if ui.Close() != nil {
-		return ErrResources
-	}
-	viewer, err := httpapi.NewPublicViewerUI(process.WebDirectory)
-	if err != nil {
-		return ErrResources
-	}
-	if viewer.Close() != nil {
-		return ErrResources
-	}
-	docs, err := httpapi.NewPublicDocumentation(process.WebDirectory)
-	if err != nil {
-		return ErrResources
-	}
-	if docs.Close() != nil {
+	if webassets.Validate(process.WebDirectory, settings.ManagementPath) != nil {
 		return ErrResources
 	}
 	return nil
