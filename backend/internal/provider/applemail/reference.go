@@ -6,7 +6,6 @@ import (
 	"mime"
 	"net/mail"
 	"net/textproto"
-	"strconv"
 	"strings"
 
 	"icloudspace/internal/mailout"
@@ -394,108 +393,19 @@ func (o *operation) ReadReference(ctx context.Context, route mailout.Route, e ma
 	if o.scope.Source.Kind == "apple_forwarded" {
 		return reference, false, nil
 	}
-	var guids []string
 	hintEpochs := map[string]uint32{}
-	known := e.ReferenceID
-	if known == "" {
-		known = e.SeedID
+	guids, err := o.initialReferenceGUIDs(ctx, client, e)
+	if err != nil {
+		return reference, false, err
 	}
-	if known == "" && e.CandidateID != "" {
-		if guid, ok := canonicalGUID(e.CandidateID); ok {
-			folder, _, _ := apple.MailGUID(guid)
-			if same(folder, "INBOX") {
-				known = e.CandidateID
-			}
-		}
+	if guids, err = o.recipientSearchGUIDs(ctx, client, route, e, guids); err != nil {
+		return reference, false, err
 	}
-	if known != "" {
-		guid, ok := canonicalGUID(known)
-		if !ok {
-			return reference, false, mailout.ErrReference
-		}
-		guids = []string{guid}
-	} else if !o.nativeMailbox() {
-		rows, e2 := client.MailSearch(ctx, "INBOX", e.Nonce, 20)
-		if e2 != nil {
-			return reference, false, o.checkpoint(ctx, e2)
-		}
-		if len(rows) >= 20 {
-			return reference, false, o.checkpoint(ctx, mailout.ErrReference)
-		}
-		for _, row := range rows {
-			guids = append(guids, row.GUID)
-		}
+	if guids, err = o.nativeHintGUIDs(ctx, route, e, guids, hintEpochs); err != nil {
+		return reference, false, err
 	}
-	if e.ReferenceID == "" && !o.nativeMailbox() {
-		rows, e2 := client.MailSearch(ctx, "INBOX", route.Recipient, 20)
-		if e2 != nil {
-			return reference, false, o.checkpoint(ctx, e2)
-		}
-		if len(rows) >= 20 {
-			return reference, false, o.checkpoint(ctx, mailout.ErrReference)
-		}
-		for _, row := range rows {
-			duplicate := false
-			for _, guid := range guids {
-				duplicate = duplicate || guid == row.GUID
-			}
-			if !duplicate {
-				guids = append(guids, row.GUID)
-			}
-		}
-	}
-	// An indexed WebMail search can be empty while the same message is already
-	// readable by UID. The canonical mail owner supplies bounded observations
-	// from this exact direct Apple mailbox, including already-consumed entries.
-	// They locate candidates only; the WebMail header/route proof below remains
-	// mandatory, and the observed mailbox epoch must still match.
-	if o.nativeMailbox() && e.ReferenceID == "" && e.SeedOutcome != nil {
-		hints, err := o.nativeSeeds(ctx, route, e)
-		if err != nil {
-			return reference, false, err
-		}
-		for _, hint := range hints {
-			guid := "message:" + hint.folder + "/" + strconv.FormatUint(uint64(hint.UID), 10)
-			guids = append(guids, guid)
-			hintEpochs[guid] = hint.UIDValidity
-		}
-	}
-	if e.ReferenceID == "" && o.scope.Source.Kind == "apple_direct" {
-		if len(o.scope.RemoteHints) > 20 {
-			return reference, false, o.checkpoint(ctx, mailout.ErrReference)
-		}
-		for _, hint := range o.scope.RemoteHints {
-			if hint.UID == 0 || hint.UIDValidity == 0 {
-				continue
-			}
-			guid := "message:INBOX/" + strconv.FormatUint(uint64(hint.UID), 10)
-			if epoch, duplicate := hintEpochs[guid]; duplicate && epoch != hint.UIDValidity {
-				return reference, false, o.checkpoint(ctx, mailout.ErrReference)
-			}
-			hintEpochs[guid] = hint.UIDValidity
-			duplicate := false
-			for _, known := range guids {
-				duplicate = duplicate || known == guid
-			}
-			if !duplicate {
-				guids = append(guids, guid)
-			}
-		}
-		for _, hint := range o.scope.ArchiveHints {
-			h, err := textproto.NewReader(bufio.NewReader(strings.NewReader(string(hint.Header)))).ReadMIMEHeader()
-			if err != nil || !archiveRecipient(h, route) {
-				continue
-			}
-			if _, ok := incomingRelay(h, route.Recipient); !ok {
-				continue
-			}
-			guid := "message:INBOX/" + strconv.FormatUint(uint64(hint.UID), 10)
-			if _, exists := hintEpochs[guid]; !exists {
-				guids = append(guids, guid)
-				hintEpochs[guid] = hint.UIDValidity
-			}
-			break
-		}
+	if guids, err = o.remoteHintGUIDs(ctx, route, e, guids, hintEpochs); err != nil {
+		return reference, false, err
 	}
 	var match referenceProof
 	for _, guid := range guids {

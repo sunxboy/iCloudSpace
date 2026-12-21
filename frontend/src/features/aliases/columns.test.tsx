@@ -16,15 +16,23 @@ const row = (over: Record<string, unknown> = {}) => ({
   ...over,
 }) as never
 
-function deps(over: Record<string, unknown> = {}) {
+function deps(over: {
+  embedded?: boolean; archived?: boolean; allSelected?: boolean; selected?: unknown[]
+} = {}) {
   return {
-    embedded: false, archived: false, stale: false, blocked: false,
-    aliases: [row()], selected: [], allSelected: false,
-    selection: new Set<string>(), groups: [{ id: 'g1', name: '工作' }],
-    accountName: () => '主号甲', groupName: () => '工作',
-    onSelectAll: vi.fn(), onToggleSelection: vi.fn(), onOpenCredential: vi.fn(),
-    onMove: vi.fn(), onCopyOtp: vi.fn(), onOpenMail: vi.fn(), onCompose: vi.fn(),
-    ...over,
+    view: { embedded: false, archived: false, stale: false, blocked: false, ...over },
+    selection: {
+      aliases: [row()], selected: over.selected ?? [], allSelected: over.allSelected ?? false,
+      selection: new Set<string>(), onSelectAll: vi.fn(), onToggleSelection: vi.fn(),
+    },
+    names: {
+      groups: [{ id: 'g1', name: '工作' }],
+      accountName: () => '主号甲', groupName: () => '工作',
+    },
+    actions: {
+      onOpenCredential: vi.fn(), onMove: vi.fn(), onCopyOtp: vi.fn(),
+      onOpenMail: vi.fn(), onCompose: vi.fn(),
+    },
   } as never
 }
 
@@ -62,6 +70,15 @@ describe('buildAliasColumns', () => {
     expect(screen.queryByText('取码')).toBeNull()
     expect(screen.queryByLabelText('从 one@icloud.com 发信')).toBeNull()
     expect(screen.getByLabelText('管理 one@icloud.com')).toBeInTheDocument()
+  })
+  it('select-all checkbox reflects all/indeterminate/none', () => {
+    const all = buildAliasColumns(deps({ allSelected: true, selected: [row()] }))
+    renderCell(<>{all[0].label}</>)
+    expect(screen.getByLabelText('勾选当前显示的邮箱')).toHaveAttribute('aria-checked', 'true')
+    cleanup()
+    const some = buildAliasColumns(deps({ selected: [row()] }))
+    renderCell(<>{some[0].label}</>)
+    expect(screen.getByLabelText('勾选当前显示的邮箱')).toHaveAttribute('aria-checked', 'mixed')
   })
   it('renders live actions with copy, mail and compose', () => {
     const columns = buildAliasColumns(deps())

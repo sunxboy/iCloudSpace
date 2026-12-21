@@ -1,55 +1,21 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
-import { ChevronLeft, ChevronRight, Search } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useControl } from '../lib/control'
 import { useResource } from '../lib/hooks'
 import type { EventsModel } from '../control/events'
 import type { AuditRecord, EventLevel, RuntimeEvent, RuntimeEventsPage, RuntimeEventsQuery, RuntimeStream } from '../control/event-contracts'
 import type { AccountPage } from '../control/contracts'
-import type { SyncEvent, SyncProgress } from '../control/sync-contracts'
+import type { SyncEvent } from '../control/sync-contracts'
 import { TableTransition } from '../components/table-transition'
 import { TablePlaceholder } from '../components/table-placeholder'
 import { RefreshButton } from '../components/refresh-button'
 import { RefreshRegion } from '../components/refresh-region'
 import { useWindowTable } from '../components/use-window-table'
 import { AnimatedSection } from '../lib/motion'
-import { Alert, Badge, Button, CopyButton, Field, Input, Loading, Modal, PageHeader, Pagination, Panel, Select, Switch, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui'
-import { formatMailTime } from '../mail/display'
-import { runtimeStage, runtimeStageLabel, runtimeMessage, terminalRuntimeEvent } from '../control/event-presentation'
-
-type Log = RuntimeEvent & { stream: RuntimeStream; generation: string | null; record_key: string; synchronization?: SyncProgress }
-type RuntimeWindow = Omit<RuntimeEventsPage, 'items'> & { items: Log[] }
-type Column<T> = { label: string; width: number; render: (row: T) => ReactNode }
-const pageSizes = [20, 50, 100, 500, 1000, 0]
-const time = (value: string) => formatMailTime(value)
-const tone = (level: string): 'danger' | 'warning' | 'neutral' => level === 'error' ? 'danger' : level === 'warn' ? 'warning' : 'neutral'
-const levels: Record<string, string> = { debug: '调试', info: '信息', warn: '警告', error: '错误' }
-const phases: Record<string, string> = {
-  directory: '同步隐私邮箱目录', mail: '同步邮件', finalize: '写入同步结果', resolve: '核对同步结果',
-  round_queued: '本轮已排队', round_succeeded: '本轮完成', round_degraded: '本轮完成，目录存在警告', round_failed: '本轮最终失败',
-  round_cancelled: '本轮已取消', round_superseded: '本轮已被替代', round_unknown: '本轮结果待核对',
-  attempt_failed: '本次尝试失败', attempt_unknown: '本次尝试结果待核对', attempt_completed: '本次尝试完成',
-  segment_pending: '继续下一批邮件', directory_degraded: '目录同步存在警告', admission_failed: '等待同步资源',
-  creation_claimed: '开始自动创建', creation_confirmed: '自动创建完成', creation_not_created: '本次未创建',
-  creation_rate_cooldown: '远端限流，进入冷却', creation_paused: '自动创建已暂停',
-}
-const actionLabels: Record<string, string> = {
-  'management.session_issued': '登录后台', 'management.logout': '退出登录', 'management.credential_changed': '修改登录密码',
-  'account.created': '创建主号', 'account.updated': '更新主号', 'account.deleted': '删除主号',
-  'local_cleanup.source_delete': '退休主号并清理本地数据', 'local_cleanup.address_purge': '清理本地归档邮箱',
-  'address.created': '创建邮箱', 'address.random_created': '随机创建邮箱', 'address.updated': '更新邮箱', 'address.deleted': '删除邮箱', 'address.archived': '归档邮箱', 'address.moved': '移动邮箱',
-  'group.created': '创建分组', 'group.renamed': '修改分组', 'group.deleted': '删除分组',
-  'credentials.issue': '发行邮箱凭据', 'credentials.supplement': '补全邮箱凭据', 'credentials.rotate_api_key': '轮换 API Key',
-  'credentials.rotate_bundle': '轮换整套凭据', 'credentials.rotate_all': '轮换全部凭据', 'credentials.rotation_cancelled': '取消待处理轮换',
-}
-const resourceLabels: Record<string, string> = { operator: '管理员', source: '主号', address: '邮箱', address_group: '邮箱分组', installation: '当前安装', credential_rotation: '凭据轮换', address_set: '邮箱集合' }
-function auditActionLabel(row: AuditRecord): string {
-  if (row.action === 'credential_export') return ({ authorized: '授权凭据导出', prepared: '准备凭据导出', failed: '凭据导出失败' } as Record<string, string>)[row.fields.operation_kind?.split('.')[0]] || '导出邮箱凭据'
-  return actionLabels[row.action] || row.action
-}
-const sourceLabel = (log: Log) => log.synchronization ? 'synchronization' : log.fields.component || (log.stream === 'history' ? '历史记录' : 'system')
-const stageLabel = (log: Log) => runtimeStageLabel(log) || phases[log.phase] || log.phase
-const attributesText = (fields: Record<string, string>) => Object.entries(fields).map(([key, value]) => key + ': ' + value).join('\n')
+import { Alert, Badge, Button, CopyButton, Loading, Modal, PageHeader, Pagination, Panel, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui'
+import { runtimeStage, runtimeMessage } from '../control/event-presentation'
+import { auditActionLabel, attributesText, entryText, levels, phases, resourceLabels, sourceLabel, stageLabel, terminal, time, tone, FlowTimeline, LogDetail, LogSourceLink, type Column, type Log, type RuntimeWindow } from './activity/log-presentation'
+import { RuntimeFilterPanel, RuntimePaginationBar } from './activity/runtime-log-controls'
 
 const logRowKey = (row: { id: string }) => row.id
 function LogTable<T extends { id: string }>({ rows, columns, loading }: { rows: T[]; columns: Column<T>[]; loading: boolean }) {
@@ -115,24 +81,6 @@ function chronological(logs: Log[]): Log[] {
     return a.record_key.localeCompare(b.record_key)
   })
 }
-function diagnosticPairs(log: Log) {
-  return [
-    ...(log.error_code ? [{ label: '诊断码', value: log.error_code }] : []),
-    ...(log.synchronization?.directory_error_code ? [{ label: '目录诊断码', value: log.synchronization.directory_error_code }] : []),
-    ...(log.attempt ? [{ label: '本次尝试', value: String(log.attempt) }] : []),
-    ...Object.entries(log.fields).map(([key, value]) => ({ label: ({ attempts: '尝试次数', failed_attempts: '失败尝试', retries: '重试次数', segments: '批次数', duration_ms: '耗时（毫秒）', request_id: '请求编号' } as Record<string, string>)[key] || key, value })),
-  ]
-}
-function entryText(log: Log) {
-  return ['[' + time(log.occurred_at) + '] ' + log.level.toUpperCase() + ' · ' + sourceLabel(log),
-    '步骤: ' + stageLabel(log), '消息: ' + runtimeMessage(log), log.source_id ? '主号: #' + log.source_id : '',
-    log.round_key ? '流程编号: ' + log.round_key : '', '状态: ' + log.outcome,
-    ...diagnosticPairs(log).map(pair => pair.label + ': ' + pair.value)].filter(Boolean).join('\n')
-}
-function terminal(log: Log | undefined) {
-  return !!log && (log.synchronization?.state === 'finished' || terminalRuntimeEvent(log))
-}
-
 export function RuntimeLogDialog({ log, onClose }: { log: Log | null; onClose: () => void }) {
   const { events, synchronization } = useControl()
   const runId = log?.round_key || '', creation = !!log && runtimeStage(log).startsWith('creation_')
@@ -156,7 +104,7 @@ export function RuntimeLogDialog({ log, onClose }: { log: Log | null; onClose: (
   return <Modal open={!!log} onOpenChange={open => { if (!open) onClose() }} title={runId ? creation ? '自动创建流程' : '邮件同步流程' : '日志详情'} description={runId ? ordered.length + ' 条流程记录' : '查看消息、请求编号和诊断上下文。'} wide>
     {log && <div className="stack">
       <div className="toolbar"><Badge tone={tone(log.level)}>{levels[log.level]}</Badge><span className="text-muted">{time(log.occurred_at)}</span><span className="mono">{sourceLabel(log)}</span><CopyButton value={copyValue} label={runId ? '复制流程记录' : '复制日志'} /></div>
-      <div className="detail-grid"><div><small className="text-muted">主号</small><div>{log.source_id ? <Link className="text-link" to={'/accounts/' + log.source_id}>主号 #{log.source_id}</Link> : '系统'}</div></div><div><small className="text-muted">{runId ? '流程编号' : '请求编号'}</small><div className="mono" style={{ overflowWrap: 'anywhere' }}>{runId || log.fields.request_id || '-'}</div></div></div>
+      <div className="detail-grid"><LogSourceLink log={log} /><div><small className="text-muted">{runId ? '流程编号' : '请求编号'}</small><div className="mono" style={{ overflowWrap: 'anywhere' }}>{runId || log.fields.request_id || '-'}</div></div></div>
       {runId ? <>
         {flow.loading && !flow.manualRefreshing && <Loading label="正在加载当前窗口中的流程记录…" />}
         {flow.error && <><Alert context="read" error={flow.error} /><p className="text-muted">目前仅展示已取得的记录，不能据此推断任务的最终状态。</p><RefreshButton variant="outline" pending={flow.loading || flow.manualRefreshing} onRefresh={flow.refresh}>重新加载流程</RefreshButton></>}
@@ -164,20 +112,11 @@ export function RuntimeLogDialog({ log, onClose }: { log: Log | null; onClose: (
         <RefreshRegion loading={flow.manualRefreshing} label="正在刷新流程记录…"><div className="stack">
           {!flow.loading && !flow.error && partial && <Alert tone="warning">当前流程记录不完整，较早记录可能已被保留窗口覆盖。任务结果以主号状态和操作记录为准。</Alert>}
           {!flow.loading && !flow.error && !ordered.some(entry => terminal(entry)) && <Alert tone="info">当前窗口尚无本轮结束记录；某次尝试失败不代表本轮最终失败。刷新流程查看后续状态。</Alert>}
-          <ol className="stack" style={{ listStyle: 'none', padding: 0, margin: 0 }}>{ordered.map(entry => <li key={entry.record_key} style={{ borderLeft: '2px solid var(--border)', padding: '4px 0 14px 18px' }}>
-            <div className="toolbar"><Badge tone={tone(entry.level)}>{stageLabel(entry)}</Badge><time className="text-muted">{time(entry.occurred_at)}</time>{entry.synchronization && <span className="text-muted">第 {entry.synchronization.segments} 批 · {entry.synchronization.trigger === 'automatic' ? '自动同步' : entry.synchronization.trigger === 'manual' ? '手动同步' : '公开读取触发'}</span>}</div>
-            <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{runtimeMessage(entry)}</p>
-            <p className="text-muted mono">{sourceLabel(entry)}{entry.fields.request_id ? ' · ' + entry.fields.request_id : ''}</p>
-            {diagnosticPairs(entry).length > 0 && <details><summary className="text-link">查看诊断详情</summary><dl className="detail-grid">{diagnosticPairs(entry).map(pair => <div key={pair.label}><dt className="text-muted">{pair.label}</dt><dd style={{ margin: 0, overflowWrap: 'anywhere' }}>{pair.value}</dd></div>)}</dl></details>}
-            {entry.synchronization && <details><summary className="text-link">步骤上下文</summary><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(entry.synchronization, null, 2)}</pre></details>}
-          </li>)}</ol>
+          <FlowTimeline entries={ordered} />
         </div></RefreshRegion>
         <div><RefreshButton variant="outline" pending={flow.loading || flow.manualRefreshing} onRefresh={flow.refresh}>刷新流程</RefreshButton></div>
-      </> : <>
-        <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{runtimeMessage(log)}</p>
-        {diagnosticPairs(log).length > 0 && <dl className="detail-grid">{diagnosticPairs(log).map(pair => <div key={pair.label}><dt className="text-muted">{pair.label}</dt><dd style={{ margin: 0 }}>{pair.value}</dd></div>)}</dl>}
-        {attributesText(log.fields) && <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{attributesText(log.fields)}</pre>}
-      </>}
+      </> : <LogDetail log={log} />}
+
     </div>}
   </Modal>
 }
@@ -245,37 +184,26 @@ function RuntimeLogs() {
     { label: '详情', width: 110, render: row => <Button variant="secondary" size="sm" onClick={() => setSelected(row)}>{row.round_key ? '查看流程' : '详情'}</Button> },
   ]
   return <div className="stack">
-    <Panel title="运行日志" description="查看当前进程与保留历史中的同步、自动创建和请求诊断。" actions={<RefreshButton variant="outline" pending={logs.loading || logs.manualRefreshing} onRefresh={refreshLatest}>刷新最新</RefreshButton>}>
-      <form className="stack" onSubmit={search}>
-        <div className="toolbar" style={{ alignItems: 'end' }}>
-          <Field label="级别"><Select aria-label="日志级别" value={level || ''} onChange={e => changeFilter('level', e.target.value)}><option value="">全部级别</option><option value="debug">调试</option><option value="info">信息</option><option value="warn">警告</option><option value="error">错误</option></Select></Field>
-          <Field label="主号"><Select aria-label="筛选主号" value={sourceID} onChange={e => changeFilter('source_id', e.target.value)}><option value="">全部主号</option>{sourceID && !accountOptions.some(account => account.id === sourceID) && <option value={sourceID}>主号 #{sourceID}</option>}{accountOptions.map(account => <option key={account.id} value={account.id}>{account.display_name || account.address_namespace} · #{account.id}</option>)}</Select></Field>
-          <Field label="查找主号"><Input aria-label="查找日志主号" placeholder="名称或邮箱" value={accountSearch} maxLength={200} onChange={e => setAccountSearch(e.target.value)} /></Field>
-          <Field label="关键词"><Input aria-label="日志关键词" placeholder="搜索消息和上下文" maxLength={200} value={keyword} onChange={e => setKeyword(e.target.value)} /></Field>
-          <Button type="submit" variant="outline"><Search size={14} />筛选</Button>
-          {(level || sourceID || query || roundKey) && <Button type="button" variant="ghost" onClick={() => { setKeyword(''); setRoundSearch(''); setAccountSearch(''); setParams(stream === 'history' ? { stream } : {}, { replace: true }) }}>重置</Button>}
-        </div>
-        <div className="toolbar" style={{ alignItems: 'end' }}>
-          <Field label="日志范围"><Select aria-label="日志范围" value={stream} onChange={e => changeFilter('stream', e.target.value)}><option value="live">当前进程</option><option value="history">保留历史</option></Select></Field>
-          <Field label="流程编号"><Input aria-label="日志流程编号" placeholder="按原流程编号筛选" value={roundSearch} maxLength={128} onChange={e => setRoundSearch(e.target.value)} /></Field>
-          <label className="checkbox-label"><Switch checked={autoRefresh} onCheckedChange={setAutoRefresh} />自动刷新最新页</label><span className="text-muted">{beforeID ? '浏览历史页时自动刷新暂停' : stream === 'history' ? '保留历史使用独立编号，不与当前进程合并。' : '进程重启或窗口覆盖会使旧记录不可用。'}</span>
-        </div>
-        {roundKey && <div className="notice mono">已限定流程：{roundKey}</div>}
-      </form>
-    </Panel>
+    <RuntimeFilterPanel
+      values={{ level, sourceID, stream, query, roundKey }}
+      search={{ keyword, roundSearch, accountSearch, onKeyword: setKeyword, onRoundSearch: setRoundSearch, onAccountSearch: setAccountSearch, onSubmit: search }}
+      accounts={accountOptions}
+      view={{ autoRefresh, browsingHistory: Boolean(beforeID), onAutoRefresh: setAutoRefresh }}
+      refresh={{ pending: logs.loading || logs.manualRefreshing, onRefresh: refreshLatest }}
+      onChangeFilter={changeFilter}
+      onReset={() => { setKeyword(''); setRoundSearch(''); setAccountSearch(''); setParams(stream === 'history' ? { stream } : {}, { replace: true }) }}
+    />
     {generationNotice && <Alert tone="info">服务进程已变化，已切换到新的日志窗口。</Alert>}
     {accounts.error && <Alert context="read" error={accounts.error}>主号选项加载失败，仍可使用当前主号筛选。</Alert>}
     {logs.error && <Alert context="read" error={logs.error} />}
     <TableTransition dataKey={logs.dataKey} stale={logs.stale} pending={logs.loading} refreshing={logs.refreshing} manualRefreshing={logs.manualRefreshing} initialLoadingVisible={logs.initialLoadingVisible} label="正在更新运行日志">
       {rows.length ? <LogTable rows={rows} columns={columns} loading={logs.loading} /> : <TablePlaceholder columns={columns} loading={logs.loading} rowHeight={60} label="正在加载日志" title={logs.error ? '日志暂不可用' : '暂无匹配日志'} description="调整筛选条件，或等待新的运行记录。" action={<RefreshButton variant="secondary" pending={logs.loading || logs.manualRefreshing} onRefresh={refreshLatest}>重新加载</RefreshButton>} />}
     </TableTransition>
-    <div className="toolbar" style={{ justifyContent: 'space-between' }}>
-      <span className="text-muted">本页 {rows.length} 条{size === 0 ? ' · 最多显示 2,000 条' : ' · 第 ' + cursors.length + ' 页'}</span>
-      <div className="row-actions"><Select aria-label="运行日志每页条数" value={size} onChange={e => setSize(Number(e.target.value))}>{pageSizes.map(value => <option key={value} value={value}>{value ? value + ' 条/页' : '当前窗口全部'}</option>)}</Select>
-        <Button variant="outline" size="sm" disabled={logs.loading || logs.stale || cursors.length === 1 || size === 0} onClick={() => setCursorState({ key, pages: cursors.slice(0, -1) })}><ChevronLeft size={14} />上一页</Button>
-        <Button variant="outline" size="sm" disabled={logs.loading || logs.stale || !logs.data?.next_before_id || size === 0 || cursors.includes(logs.data.next_before_id)} onClick={() => setCursorState({ key, pages: [...cursors, logs.data!.next_before_id!] })}>更早记录<ChevronRight size={14} /></Button>
-      </div>
-    </div>
+    <RuntimePaginationBar count={rows.length} size={size} page={cursors.length}
+      hasNext={Boolean(logs.data?.next_before_id) && !cursors.includes(logs.data?.next_before_id || '')}
+      busy={logs.loading || logs.stale} onSize={setSize}
+      onPrev={() => setCursorState({ key, pages: cursors.slice(0, -1) })}
+      onNext={() => setCursorState({ key, pages: [...cursors, logs.data!.next_before_id!] })} />
     <RuntimeLogDialog log={selected} onClose={() => setSelected(null)} />
   </div>
 }
