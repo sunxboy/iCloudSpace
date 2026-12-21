@@ -1,5 +1,5 @@
-import { ClientStateError, clientStateControlBase } from './client-state-handoff.ts'
-import type { ClientStateStorage } from './client-state-handoff.ts'
+import { ClientStateError, clientStateControlBase } from './client-state-core.ts'
+import type { ClientStateStorage } from './client-state-core.ts'
 
 let configured: { previous: string; current: string } | undefined
 export function configureEntryHandoff(current: string, previous?: string): void {

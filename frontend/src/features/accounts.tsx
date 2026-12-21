@@ -6,38 +6,35 @@ import { TablePlaceholder } from '../components/table-placeholder'
 import { RefreshButton } from '../components/refresh-button'
 import { RefreshRegion } from '../components/refresh-region'
 import { RefreshIcon } from '../components/animated-icon'
-import { ArrowLeft, ArrowUpRight, LogIn, LogOut, Plus, Server, ShieldCheck } from 'lucide-react'
+import { ArrowLeft, ArrowUpRight, Plus } from 'lucide-react'
 import { useControl, useControlSession } from '../lib/control'
 import { AccountRecoveryStore } from '../control/account-recovery'
 import type { AccountRecovery, AccountRecoveryInput, AccountRecoverySnapshot } from '../control/account-recovery'
 import { ClientStateError, safeBrowserStorage } from '../control/client-state-handoff'
-import { AccountRecoveryActions, accountRecoveryCopyValue, accountRecoveryLabel, appleReceiptError, deviceDispatchAccepted, providerLabels, appleVerificationAction, nextAppleLoginAction, providerRecoveryDisposition, recoveriesNeedingAttention, retainReadableAccountRecoveries, sameAccountRecovery } from './accounts/recovery'
+import { AccountRecoveryActions, accountRecoveryCopyValue, accountRecoveryLabel, appleReceiptError, providerLabels, appleVerificationAction, nextAppleLoginAction, providerRecoveryDisposition, recoveriesNeedingAttention, retainReadableAccountRecoveries, sameAccountRecovery } from './accounts/recovery'
 import { LocalCleanupDialog } from './local-cleanup'
 import { useResource } from '../lib/hooks'
-import { AnimatePresence, AnimatedSection } from '../lib/motion'
-import { Alert, Badge, Button, Checkbox, CopyButton, Empty, Field, Input, Loading, Modal, PageHeader, Pagination, Panel, Progress, Select, Switch, useErrorFeedback, useToast } from '../components/ui'
+import { Alert, Button, Checkbox, CopyButton, Empty, Field, Input, Loading, Modal, PageHeader, Pagination, Panel, Select, Switch, useErrorFeedback, useToast } from '../components/ui'
 import { AliasList } from './aliases'
 import { AliasArchiveSyncNotice } from './alias-archive-notice'
 import type { AccountCreate, AccountPatch } from '../control/contracts'
-import type { ProviderAction, ProviderActionInput, ProviderAuthResult } from '../control/provider-session-contracts'
+import type { ProviderAction, ProviderAuthResult } from '../control/provider-session-contracts'
+import { buildProviderActionInput } from './account-provider-input'
+import { ImapPanel, SyncState } from './accounts/imap-panel'
+import { ApplePanel } from './accounts/apple-panel'
+import { AppleAuthModal, type AppleAuthForm, type AppleResumeIntent } from './accounts/apple-auth-modal'
+import { PendingKeysModal } from './accounts/pending-keys-modal'
 import type { HMEReconciliation } from '../control/hme-contracts'
-import { feedbackDetails, ReceiptError } from '../lib/feedback'
-import { diagnosticMessage } from '../lib/diagnostic-message'
+import { ReceiptError } from '../lib/feedback'
 import { hmeResultHint } from '../control/hme-presentation'
 import { ControlError } from '../transport'
 import { accountSubmission, imapSourceChanged, validateAccountForm, accountView, allAccountMetadata, initialAccountForm, formFromAccount, accountDetail, accountIdentity,
-  receiveLabel, formatTime, formatIMAPEndpoint, isForwardedICloudIMAP, syncProgressPresentation, unknownMutation, newOperationKey, emailPattern, pendingKeyExports, pendingKeyStatus, pendingKeyMaterialStatus, accountErrorHint, accountListProgress,
+  receiveLabel, formatTime, formatIMAPEndpoint, isForwardedICloudIMAP, unknownMutation, newOperationKey, emailPattern, pendingKeyExports, accountErrorHint, accountListProgress,
   type AccountForm, type AccountView, type AccountDetail, type PendingKeyView } from './accounts/model'
 
 const appleInvalid = (error: unknown) => error instanceof ControlError && ['PROVIDER_LOGIN_REQUIRED', 'HME_LOGIN_REQUIRED'].includes(error.code)
 function changed(accountId: string) { window.dispatchEvent(new CustomEvent('icloudspace:aliases-changed', { detail: { accountId } })) }
 
-function SyncState({ account, details = false }: { account: AccountView, details?: boolean }) {
-  const progress = syncProgressPresentation(account.syncProgress)
-  const label = !account.enabled ? '已停用' : !account.syncObserved ? '详情查看' : progress.active ? progress.label : account.syncProgress===null&&account.lastSyncedAt&&account.lastSyncStatus==='pending' ? '暂无当前进度' : ({ok:'同步正常',error:'同步异常',degraded:'部分完成',unknown:'结果待确认',cancelled:'已取消',superseded:'配置已变更',pending:'待同步'}[account.lastSyncStatus])
-  const tone = !account.enabled ? 'neutral' : progress.active ? 'neutral' : account.lastSyncStatus==='degraded'||account.lastSyncStatus==='unknown' ? 'warning' : account.lastSyncStatus === 'ok' ? 'success' : account.lastSyncStatus === 'error' ? 'danger' : 'neutral'
-  return <div className="stack" style={{ gap: 5 }}><Badge tone={tone}>{label}</Badge>{progress.active && account.enabled && <><small className="text-muted">{progress.stageLabel}{progress.percentage !== null ? ` · ${Math.round(progress.percentage)}%` : ''}</small>{details && <Progress aria-label={progress.stageLabel} value={progress.percentage} className="mt-1 h-1.5" />}</>}</div>
-}
 
 const accountColumns: TableColumn[] = [
     { key: 'identity', label: '主号 / 后缀', width: 250, render: account => <><Link className="text-link" to={`/accounts/${account.id}`}>{accountIdentity(account)}</Link><div className="text-muted">{account.name || '未填写备注'}</div></> },
@@ -143,11 +140,9 @@ export function AccountFormPage() {
   </div>
 }
 
-type Intent = 'sync-aliases' | 'enable-auto' | null
+type Intent = AppleResumeIntent
 type Confirm = 'delete' | 'enable' | 'disable' | 'disconnect' | null
-const autoStatus: Record<string, string> = { unconfigured: '尚未配置', disabled: '已关闭', scheduled: '已安排', paused: '已暂停', login_required: '需要 Apple 登录', error: '最近执行异常', running: '正在创建', capacity_reached: '容量已满', unresolved_attempt: '原创建结果待确认' }
-const creationAttemptLabels: Record<string, string> = { scheduled: '已安排', claimed: '处理中', confirmed: '已创建', not_created: '未创建', unknown: '结果待确认', cancelled: '已取消' }
-type Recovery = { kind: 'metadata' | 'auto' | 'sync' } | {kind:'attempt';id:string}
+export type Recovery = { kind: 'metadata' | 'auto' | 'sync' } | {kind:'attempt';id:string}
 
 
 export function AccountDetailPage() {
@@ -166,12 +161,10 @@ export function AccountDetailPage() {
   const schedule = resource.data?.autoCreation
   const custom = account?.mailboxType === 'custom'
   const authenticated = apple?.status === 'authenticated'
-  const directoryLoginRestored = authenticated && ['login_required','authentication_required','directory_authentication_required'].includes(account?.lastSyncError || '')
   const [busy, setBusy] = useState('')
   const [actionError, setActionError] = useState<unknown>(null)
   const [recovery, setRecovery] = useState<Recovery | null>(null)
   const [confirm, setConfirm] = useState<Confirm>(null)
-  const [errorOpen, setErrorOpen] = useState(false)
   const [summary, setSummary] = useState<HMEReconciliation | null>(null)
   const [addOpen, setAddOpen] = useState(false)
   const [aliasDraft, setAliasDraft] = useState({ address: '', label: '' })
@@ -179,9 +172,7 @@ export function AccountDetailPage() {
   const [count, setCount] = useState('5')
   const [appleOpen, setAppleOpen] = useState(false)
   const [appleStep, setAppleStep] = useState<'login' | 'verification'>('login')
-  const appleStepPanel = useRef<HTMLDivElement>(null)
-  const focusAppleStep = () => { if (appleStepPanel.current && !appleStepPanel.current.inert) appleStepPanel.current.querySelector<HTMLInputElement>('input')?.focus() }
-  const [appleForm, setAppleForm] = useState({ appleId: '', password: '', region: 'global', code: '', challengeId: '', flow: '' })
+  const [appleForm, setAppleForm] = useState<AppleAuthForm>({ appleId: '', password: '', region: 'global', code: '', challengeId: '', flow: '' })
   const [appleError, setAppleError] = useState<unknown>(null)
   const [appleResult, setAppleResult] = useState<ProviderAuthResult | null>(null)
   const [inFlightRecord, setInFlightRecord] = useState<AccountRecovery | null>(null)
@@ -289,7 +280,7 @@ export function AccountDetailPage() {
       try {
         while (step && alive(id)) {
           const request_key = newOperationKey('apple')
-          const body = step === 'login' ? null : providerInput(step,request_key,current)
+          const body = step === 'login' ? null : buildProviderActionInput(step, request_key, current, appleForm.code, phone)
           const original = prepareSaved({kind:'provider',source_id:id,action:step,request_key})
           try {
             const response = body === null ? await control.providerSessions.login(id,{request_key,password:appleForm.password}) : await control.providerSessions.action(id,body)
@@ -302,16 +293,6 @@ export function AccountDetailPage() {
       } finally {if(alive(id))setAppleForm(previous=>({...previous,password:'',code:''}))}
     },setAppleError)
     if(resume&&alive(id))await resumeAfterConfirmedAuth(resume)
-  }
-  function providerInput(action:Exclude<ProviderAction,'login'>,request_key:string,current=appleResult):ProviderActionInput {
-    if(!current)throw new Error('请先读取原认证挑战。')
-    const common={request_key,challenge_token:current.challenge_token}
-    if(action==='verify_device_code')return {...common,action,code:appleForm.code.trim()}
-    const selected=current.options?.phones.find(p=>p.id===phone)
-    if(action==='send_sms'||action==='verify_sms'){if(!selected)throw new Error('请选择服务器返回的电话号码。');return action==='send_sms'?{...common,action,phone_id:selected.id,mode:selected.mode}:{...common,action,phone_id:selected.id,mode:selected.mode,code:appleForm.code.trim()}}
-    if(action==='trust_browser')return {...common,action,confirm_browser_trust:true}
-    if(action==='load_challenge'||action==='send_device_code'||action==='decline_trust'||action==='exchange_token'||action==='validate_session')return {...common,action}
-    throw new Error('此认证步骤尚不可在当前页面执行。')
   }
   function prepareSaved(input: AccountRecoveryInput): AccountRecovery {
     if (!recoveryActions) throw new ClientStateError('account_session_unconfirmed')
@@ -360,7 +341,7 @@ export function AccountDetailPage() {
     const request_key=newOperationKey('apple')
     let resume:Intent=null
     setAppleError(null)
-    await run(action,async()=>{const body=providerInput(action,request_key),original=prepareSaved({kind:'provider',source_id:id,action,request_key});try{const result=await control.providerSessions.action(id,body);if(alive(id))resume=await applyApple(result.result,original)}catch(error){providerFailure(original,error);throw error}},setAppleError)
+    await run(action,async()=>{const body=buildProviderActionInput(action, request_key, appleResult, appleForm.code, phone),original=prepareSaved({kind:'provider',source_id:id,action,request_key});try{const result=await control.providerSessions.action(id,body);if(alive(id))resume=await applyApple(result.result,original)}catch(error){providerFailure(original,error);throw error}},setAppleError)
     if(resume&&alive(id))await resumeAfterConfirmedAuth(resume)
   }
   async function queryApple(){if(applePending){setAppleError(null);await querySaved(applePending)}}
@@ -502,98 +483,20 @@ export function AccountDetailPage() {
   const choosingTrust = appleStep === 'verification' && appleAction === 'trust_browser'
   const progressStep = inFlightRecord?.kind === 'provider' && busy ? inFlightRecord.action : null
   const appleNeedsCode = appleStep === 'verification' && (appleAction === 'verify_device_code' || appleAction === 'verify_sms')
-  useEffect(() => {
-    if (appleOpen && appleNeedsCode && !blocked && !appleError) appleStepPanel.current?.querySelector<HTMLInputElement>('input[autocomplete="one-time-code"]')?.focus()
-  }, [appleOpen, appleNeedsCode, blocked, appleError])
   if (!account || account.id !== id) return <div className="stack"><PageHeader title="主号详情" actions={<Button variant="ghost" asChild><Link to="/accounts"><ArrowLeft size={14} /> 返回</Link></Button>} />{resource.error ? <><Alert context="read" error={resource.error} /><RefreshButton variant="outline" pending={resource.loading || resource.manualRefreshing} onRefresh={resource.refresh} loadingLabel="重新读取中…">重新读取</RefreshButton></> : <Panel><Loading label="正在读取主号…" /></Panel>}</div>
   return <div className="stack"><PageHeader eyebrow={<Link className="text-link" to="/accounts">WORKSPACE / ACCOUNTS</Link>} title={accountIdentity(account)} description={account.name || '管理连接、Apple 会话与所属隐私邮箱。'} actions={<><Button variant="outline" disabled={blocked || !account.enabled || account.syncProgress?.active} aria-busy={busy === 'mail-sync' || !!account.syncProgress?.active} onClick={() => void syncMail()}><RefreshIcon refreshing={busy === 'mail-sync' || !!account.syncProgress?.active} size={14} />{busy === 'mail-sync' || account.syncProgress?.active ? '同步处理中' : '同步邮件'}</Button><Button variant="secondary" asChild><Link to={`/accounts/${id}/edit`}>编辑主号</Link></Button></>} />
     {(actionError && !confirm && !addOpen || resource.error) && <Alert context={!confirm && !addOpen && actionError ? 'action' : 'read'} error={!confirm && !addOpen && actionError || resource.error} attention={actionError ? "focus" : "notify"} />}{resource.data?.errors.map((error,index)=><Alert key={index} context="read" error={error}/>)}{recovery && <Alert tone="warning"><div className="stack"><span>原操作结果尚未确认，保留原引用，仅查询，不会重新提交。</span>{recovery.kind==='attempt'&&<code>原尝试 #{recovery.id}</code>}<Button variant="outline" disabled={Boolean(busy)} loading={busy === 'query-original'} loadingLabel="正在查询…" onClick={()=>void queryRecovery()}>查询原操作结果</Button></div></Alert>}
     {recoverySnapshot.blocked&&<Alert tone="warning"><div className="stack"><span>原操作记录暂不可完整读取或保存。已读取的原标识仍可查询；新的提交暂时停用，请保留浏览器数据。</span><Button variant="outline" disabled={Boolean(busy)} onClick={refreshSavedRecovery}>重新读取操作记录</Button></div></Alert>}
     {visibleRecoveries.some(record => !appleOpen || record.kind !== 'provider')&&<Alert tone="warning"><div className="stack"><span>已保留主号 #{id} 的原操作引用。查询不会重新提交、确认凭据或发起新的认证动作。</span>{visibleRecoveries.filter(record => !appleOpen || record.kind !== 'provider').map(original=><div className="stack" key={accountRecoveryLabel(original)}><details><summary>查看原操作标识</summary><code className="mono break-all">{accountRecoveryLabel(original)}</code></details><div className="row-actions"><CopyButton value={accountRecoveryCopyValue(original)} label="复制原标识"/><Button variant="outline" disabled={Boolean(busy)} loading={busy === 'query-saved:'+accountRecoveryLabel(original)} loadingLabel="正在查询…" onClick={()=>void querySaved(original)}>查询原请求</Button></div></div>)}</div></Alert>}
-    <Panel title={<span className="row-actions"><Server size={16} /> IMAP 连接与同步</span>} actions={<div className="row-actions">{!account.syncProgress?.active && <SyncState account={account} />}<Button variant="outline" size="sm" disabled={blocked} loading={busy === 'source-reveal'} loadingLabel="正在读取…" onClick={()=>void revealSource()}>查看连接凭据</Button></div>}><dl className="detail-facts"><div><dt>收件规则</dt><dd>{receiveLabel(account)}</dd></div><div><dt>IMAP 服务</dt><dd className="mono">{formatIMAPEndpoint(account)}</dd></div><div><dt>登录身份</dt><dd>{account.imapUsername}</dd></div><div><dt>最近同步</dt><dd>{formatTime(account.lastSyncedAt, { seconds: true })}</dd></div><div><dt>所属邮箱</dt><dd>{account.aliasCount ?? '未提供'} 个</dd></div><div><dt>邮箱类型</dt><dd>{custom ? `自定义 · @${account.emailSuffix}` : 'iCloud 隐私邮箱'}</dd></div></dl>{account.syncProgress?.active && <div className="account-sync-progress"><SyncState account={account} details /></div>}{account.lastSyncError && <div className="stack"><Alert tone={directoryLoginRestored ? 'info' : 'warning'} title="上次同步提示" diagnostics={{code:account.lastSyncError}}>{directoryLoginRestored ? '上次同步目录时 Apple 会话已失效。当前已登录，可以再次同步隐私邮箱。' : diagnosticMessage(account.lastSyncError, '本轮同步有步骤未完成，请查看同步诊断。')}</Alert><div className="panel-actions"><Button variant="secondary" size="sm" onClick={() => setErrorOpen(true)}>查看同步诊断</Button></div></div>}</Panel>
-    {!custom ? <Panel title={<span className="row-actions"><ShieldCheck size={16} /> Apple 账户</span>} description="连接隐私邮箱目录，管理自动创建计划。" actions={<Badge tone={authenticated ? 'success' : apple?.status === 'expired' ? 'warning' : 'neutral'}>{authenticated ? 'Apple 已登录' : apple?.status === 'expired' ? 'Apple 登录已过期' : apple ? 'Apple 未登录' : '登录状态暂不可用'}</Badge>}>
-      <div className="account-session"><div className="session-summary"><strong>{apple?.appleId || account.email}</strong><p>{apple?.region === 'cn' ? '中国大陆' : '全球'}{apple?.expiresAt ? ` · 有效期至 ${formatTime(apple.expiresAt)}` : authenticated ? ' · 会话已保存' : ' · 登录后即可同步目录'}</p></div><div className="session-actions"><Button variant="outline" size="sm" disabled={blocked||!account.enabled} onClick={()=>{setAppleCreate(true);setAliasDraft({address:'',label:''});setAddOpen(true)}}><Plus size={14}/>创建隐私邮箱</Button><Button variant="secondary" size="sm" disabled={blocked || !account.enabled} aria-busy={busy === 'aliases-sync'} onClick={() => void syncAliases()}><RefreshIcon refreshing={busy === 'aliases-sync'} size={14} />{busy === 'aliases-sync' ? '目录同步中…' : '同步隐私邮箱'}</Button><Button variant="outline" size="sm" disabled={Boolean(busy)} onClick={() => openApple()}><LogIn size={14} />{applePending?'查询原认证':authenticated ? '重新登录' : '登录 Apple'}</Button>{authenticated && <Button variant="outline" size="sm" disabled={blocked} onClick={() => { setActionError(null); setConfirm('disconnect') }}><LogOut size={14} />退出 Apple</Button>}</div></div>
-      {summary && <div className="notice">上次目录同步共读取 {summary.active + summary.inactive} 个地址，新增 {summary.imported}，已存在 {summary.existing}，Apple 已停用 {summary.inactive}，因本地容量暂未启用 {summary.pending}，冲突 {summary.conflicts}。
-        {summary.skipped_forward > 0 && <>其中 {summary.skipped_forward} 个地址的转发目的地与本主号配置的收件邮箱不同，已跳过。</>}
-      </div>}
-      <AliasArchiveSyncNotice accountId={id} summary={summary} />
-      {schedule ? <section className="auto-create-section"><div className="automation-heading"><div><h3>自动创建隐私邮箱</h3><p>按当前服务器策略分轮安排，具体时间以返回的计划为准。</p></div><div className="session-actions"><Badge tone={schedule.status === 'error' ? 'danger' : schedule.enabled ? 'success' : 'neutral'}>{autoStatus[schedule.status] || '状态待核对'}</Badge><Button variant={schedule.enabled ? 'outline' : 'secondary'} size="sm" disabled={blocked || (!schedule.enabled && !account.enabled)} loading={busy === 'auto'} loadingLabel="正在更新…" onClick={() => void setAuto(!schedule.enabled)}>{schedule.enabled ? '关闭自动创建' : '开启自动创建'}</Button></div></div><dl className="detail-facts"><div><dt>下次执行</dt><dd>{formatTime(schedule.nextRunAt, { seconds: true })}</dd></div><div><dt>计划时间</dt><dd>{(schedule.plannedTimes?.length ? schedule.plannedTimes : schedule.plannedAt ? [schedule.plannedAt] : []).length ? (schedule.plannedTimes?.length ? schedule.plannedTimes : [schedule.plannedAt]).map((time: string|null) => <span className="schedule-time" key={time}>{formatTime(time, { seconds: true })}</span>) : '暂无计划'}</dd></div><div><dt>最近尝试</dt><dd>{formatTime(schedule.lastAttemptedAt, { seconds: true })}</dd></div><div><dt>最近创建</dt><dd>{formatTime(schedule.lastCreatedAt, { seconds: true })}{schedule.lastAliasAddress && <small className="mono">{schedule.lastAliasAddress}</small>}</dd></div></dl>{schedule.lastError && <Alert tone="warning" title="自动创建提示" diagnostics={{code:schedule.lastError}}>{diagnosticMessage(schedule.lastError, '自动创建遇到问题，请查看最近的创建记录。')}</Alert>}{schedule.raw?.pending_attempt && <div className="panel-actions"><span className="text-muted">原尝试 #{schedule.raw.pending_attempt.id} · {creationAttemptLabels[schedule.raw.pending_attempt.state] || '状态待核对'}</span><Button variant="outline" size="sm" disabled={blocked} loading={busy === 'resolve-attempt'} loadingLabel="正在核对…" onClick={()=>void resolveAttempt()}>解析原尝试</Button></div>}<div className="panel-actions"><Button variant="secondary" size="sm" disabled={blocked} onClick={() => void loadKeys()}>领取自动创建凭据</Button><Button variant="outline" size="sm" asChild><Link to={`/activity?account_id=${encodeURIComponent(id)}`}>查看主号日志<ArrowUpRight size={14} /></Link></Button></div></section> : <p className="text-muted">自动创建状态暂不可用。</p>}
-    </Panel> : <Panel title="生成自定义邮箱" description={`按 8–12 位随机英文数字 + @${account.emailSuffix} 生成；不调用 Apple，主号累计数量不设上限。`}><div className="field-row"><Field label="本次生成数量（1–1000）"><Input type="number" min={1} max={1000} value={count} disabled={blocked} onChange={e => setCount(e.target.value)} /></Field><Button disabled={blocked || !account.enabled || account.syncProgress?.active} loading={busy === 'random'} loadingLabel="正在生成…" onClick={() => void generate()}>生成随机邮箱</Button></div></Panel>}
+    <ImapPanel account={account} id={id} custom={custom} authenticated={authenticated} blocked={blocked} busy={busy} sourceSecret={sourceSecret} onRevealSource={() => void revealSource()} onCloseSecret={() => setSourceSecret(null)} />
+    <ApplePanel account={account} custom={custom} apple={apple ?? null} applePending={applePending} schedule={schedule ?? null} summary={summary} id={id} authenticated={authenticated} blocked={blocked} busy={busy} count={count} onCountChange={setCount} onSyncAliases={() => void syncAliases()} onSetAuto={enabled => void setAuto(enabled)} onOpenApple={() => openApple()} onDisconnect={() => { setActionError(null); setConfirm('disconnect') }} onCreateAppleAlias={() => { setAppleCreate(true); setAliasDraft({ address: '', label: '' }); setAddOpen(true) }} onLoadKeys={() => void loadKeys()} onResolveAttempt={() => void resolveAttempt()} onGenerate={() => void generate()} />
     <Panel title="所属隐私邮箱" description="搜索、分组、复制、轮换、停用和发信均使用当前主号范围。" actions={<Button variant="outline" disabled={blocked} onClick={() => { setAliasDraft({ address: '', label: '' }); setAppleCreate(false); setActionError(null); setAddOpen(true) }}><Plus size={14} /> 手动登记</Button>}><AliasList accountId={id} embedded /></Panel>
     <Panel title="主号操作" description="停用会阻止所属邮箱取件。删除主号会撤销本地访问并进入可查询的清理流程。远端 Apple 账号与邮箱保持。"><div className="row-actions"><Button variant="outline" disabled={blocked} onClick={() => { setActionError(null); setConfirm(account.enabled ? 'disable' : 'enable') }}>{account.enabled ? '停用主号' : '启用主号'}</Button><Button variant="destructive" disabled={blocked} onClick={() => setConfirm('delete')}>删除主号</Button></div></Panel>
     <Modal open={Boolean(confirm) && confirm !== 'delete'} onOpenChange={open => { if (!open && !busy) setConfirm(null) }} title={confirm === 'delete' ? '永久删除主号' : confirm === 'disconnect' ? '退出 Apple 登录' : confirm === 'disable' ? '停用主号' : '启用主号'} description={confirm === 'delete' ? `仅删除空主号 ${accountIdentity(account)}。如有关联数据，服务器会拒绝删除并保留它们。` : confirm === 'disconnect' ? '退出后，目录同步、自动创建和发信可能需要重新登录 Apple。IMAP 连接单独管理。' : confirm === 'disable' ? '所属隐私邮箱的全部取件凭据会立即失效，并停止此主号的同步。' : '恢复主号同步与所属邮箱的取件能力。'} footer={<><Button variant="outline" disabled={blocked} onClick={() => setConfirm(null)}>取消</Button><Button variant={confirm === 'delete' || confirm === 'disable' ? 'destructive' : 'default'} disabled={blocked} loading={Boolean(busy)} loadingLabel="正在处理…" onClick={() => void confirmAction()}>确认操作</Button></>}>{Boolean(actionError) && <Alert error={actionError} attention="focus">{accountErrorHint(actionError)}</Alert>}<p className="mono">{accountIdentity(account)}</p></Modal>
     {confirm === 'delete' && <LocalCleanupDialog key={id} sourceID={id} revision={account.raw.revision} confirmation={account.raw.address_namespace} onClose={() => setConfirm(null)} onAccepted={() => { changed(id); navigate('/accounts', { replace: true }) }} />}
-    <Modal open={sourceSecret!==null} onOpenChange={open=>{if(!open)setSourceSecret(null)}} title="连接凭据" description="仅在本弹窗短暂持有，关闭后清除页面引用。" footer={<CopyButton value={sourceSecret||''} label="复制 IMAP 密码"/>}><Input type="password" readOnly value={sourceSecret||''} aria-label="当前连接密码"/></Modal><Modal open={errorOpen} onOpenChange={setErrorOpen} title="完整同步诊断" description="诊断是纯文本展示，不执行其中的 HTML。" wide footer={<CopyButton value={account.lastSyncErrorLog || account.lastSyncError || ''} label="复制完整诊断" />}><pre className="mono" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: '55vh', overflow: 'auto' }}>{account.lastSyncErrorLog || account.lastSyncError}</pre><Link className="text-link" to={`/activity?account_id=${encodeURIComponent(id)}`} onClick={() => setErrorOpen(false)}>查看主号运行日志</Link></Modal>
+
     <Modal open={addOpen} onOpenChange={open => { if (!busy) setAddOpen(open) }} title={appleCreate?'创建 Apple 隐私邮箱':'手动登记邮箱'} description={appleCreate?'只发送一次明确创建请求；结果未确认时查询原请求，不重新创建。':custom ? `填写 @${account.emailSuffix} 下的地址，仅登记本地取件身份。` : '登记已经存在的隐私邮箱地址；此操作不会在 Apple 创建新地址。'} footer={<><Button variant="outline" disabled={blocked} onClick={() => setAddOpen(false)}>取消</Button><Button type="submit" form="register-alias" disabled={blocked} loading={busy === 'add'} loadingLabel="正在处理…">{appleCreate?'创建隐私邮箱':'登记邮箱'}</Button></>}><form id="register-alias" className="stack" onSubmit={addAlias}>{!appleCreate && <Field label="邮箱地址"><Input required type="email" value={aliasDraft.address} disabled={blocked} onChange={e => setAliasDraft(previous => ({ ...previous, address: e.target.value }))} /></Field>}<Field label="用途备注"><Input maxLength={100} value={aliasDraft.label} disabled={blocked} onChange={e => setAliasDraft(previous => ({ ...previous, label: e.target.value }))} /></Field>{Boolean(actionError) && <Alert error={actionError} attention="focus">{accountErrorHint(actionError)}</Alert>}</form></Modal>
-    <Modal open={appleOpen} onOpenChange={open => { if (!open) closeApple() }}
-      title={applePending ? '核对 Apple 登录' : choosingTrust ? '要信任此登录环境吗？' : appleNeedsCode ? (appleAction === 'verify_sms' ? '输入短信验证码' : '输入设备验证码') : appleStep === 'verification' ? appleActionLabel : '登录 Apple 账户'}
-      description={appleStep === 'verification' ? (appleNeedsCode ? '请输入受信任设备或手机上显示的六位数字。' : undefined) : '如需设备验证，继续后会请求一次验证码。'}
-      footer={<>
-        <Button variant="outline" disabled={Boolean(busy)} onClick={closeApple}>取消</Button>
-        {appleStep === 'verification' && !choosingTrust && !applePending && <Button variant="ghost" disabled={blocked} onClick={() => { setAppleStep('login'); setAppleError(null); setAppleForm(previous => ({ ...previous, password: '', code: '' })) }}>返回登录</Button>}
-        {choosingTrust && !applePending && <>
-          <Button type="button" variant="outline" disabled={blocked} loading={busy === 'decline_trust'} loadingLabel="正在选择…" onClick={() => void explicitAppleAction('decline_trust')}>仅本次登录</Button>
-          <Button type="button" variant="secondary" disabled={blocked} loading={busy === 'trust_browser'} loadingLabel="正在请求信任…" onClick={() => void explicitAppleAction('trust_browser')}>信任此登录环境</Button>
-        </>}
-        {!applePending && !choosingTrust && <Button type="submit" form="apple-auth" disabled={blocked || appleStep === 'verification' && (!appleAction || appleAction === 'verify_security_key')} aria-live="polite" loading={submittingApple} loadingLabel={appleLoadingLabel}>{appleStep === 'verification' ? (appleNeedsCode ? '验证验证码' : appleActionLabel) : '继续'}</Button>}
-      </>}>
-      <form id="apple-auth" className="stack" onSubmit={submitApple}>
-        {applePending && <Alert tone="warning" title="核对上次登录" error={appleError || undefined} diagnostics={{ ...feedbackDetails(appleError), requestId:applePending.request_key }}><div className="stack"><span>{appleResult?.state === 'expired' ? '上次登录已过期，可以保留原回执并开始新的登录。' : !appleError && '上次请求尚无确认结果，请查询后继续。'}</span>
-          <Button type="button" variant="outline" disabled={Boolean(busy)} loading={busy === 'query-saved:'+accountRecoveryLabel(applePending)} loadingLabel="正在查询…" onClick={()=>void queryApple()}>查询原认证结果</Button>
-          {appleResult?.state === 'expired' && <Button type="button" disabled={Boolean(busy)} onClick={()=>void restartExpiredApple()}>保留回执并重新登录</Button>}
-        </div></Alert>}
-        {!applePending && Boolean(appleError) && <Alert error={appleError} title={appleErrorTitle} tone={receiptError && appleResult?.receipt?.action === 'send_device_code' && appleResult.receipt.outcome === 'rejected' ? 'warning' : undefined} attention="focus">{accountErrorHint(appleError)}</Alert>}
-        {progressStep && !applePending && <p role="status" className="request-progress">{appleLoadingLabel}</p>}
-        <AnimatePresence initial={false}>{applePending ? null : appleStep === 'login' ?
-          <AnimatedSection key="apple-login" className="stack" ref={appleStepPanel} onAnimationComplete={focusAppleStep}>
-            <Field label="Apple ID"><Input required autoComplete="username" value={appleForm.appleId} disabled /></Field>
-            <Field label="Apple 账户密码"><Input required type="password" autoComplete="current-password" value={appleForm.password} disabled={blocked} onChange={e => setAppleForm(previous => ({ ...previous, password: e.target.value }))} /></Field>
-            <Field label="Apple 服务区域"><Select value={appleForm.region} disabled><option value="global">全球</option><option value="cn">中国大陆</option></Select></Field>
-          </AnimatedSection> :
-          <AnimatedSection key="apple-verification" className="stack" ref={appleStepPanel} onAnimationComplete={focusAppleStep}>
-            {choosingTrust && <div className="stack"><strong>身份验证已通过</strong><p>选择“仅本次登录”可继续建立当前会话。选择“信任此登录环境”会让 Apple 记住 iCloudSpace 的登录环境，以后可能减少验证次数。</p></div>}
-            {appleAction === 'exchange_token' && <p role="status">{appleResult?.receipt?.action === 'trust_browser' ? 'Apple 已接受信任请求。' : appleResult?.receipt?.action === 'decline_trust' ? '已选择仅本次登录。' : 'Apple 已接受登录凭据。'}点击“完成登录”建立并保存主号会话。</p>}
-            {appleAction === 'validate_session' && <p>请验证已保存的会话。验证成功后会更新主号登录状态。</p>}
-            {!appleAction && !progressStep && !appleError && <p role="status">{appleResult?.state === 'complete' && appleResult.session?.authenticated ? '此认证流程已完成，主号已登录。可以关闭窗口。' : '本次认证尚无可执行的下一步。请关闭窗口后核对主号状态。'}</p>}
-            {appleAction === 'verify_security_key' && <Alert tone="warning">此账户要求使用硬件安全密钥，请前往 Apple 完成验证。</Alert>}
-            {appleAction === 'load_challenge' && <p>请重新读取 Apple 为本次登录提供的验证方式。</p>}
-            {appleNeedsCode && <>
-              {!busy && deviceDispatchAccepted(appleResult) && appleAction === 'verify_device_code' && <p role="status">Apple 已受理发码请求，请查看受信任设备上的验证码。</p>}
-              {!busy && appleResult?.receipt?.action === 'send_sms' && appleResult.receipt.outcome === 'accepted' && appleAction === 'verify_sms' && <p role="status">已请求短信验证码，请查看接收短信的手机。</p>}
-              <div className="row-actions">
-                {appleResult?.options?.trusted_device && appleResult.options.sms && <Select aria-label="验证方式" value={appleAction === 'verify_sms' ? 'sms' : 'device'} disabled={blocked} onChange={e => { setFactor(e.target.value === 'sms' ? 'sms' : 'device'); setAppleError(null); setAppleForm(previous => ({...previous,code:''})) }}><option value="device">受信任设备</option><option value="sms">短信验证码</option></Select>}
-                {appleAction === 'verify_device_code' && <Button type="button" variant="outline" disabled={blocked} loading={busy === 'send_device_code'} loadingLabel="正在发送…" onClick={() => void explicitAppleAction('send_device_code')}>重新发送设备验证码</Button>}
-                {appleAction === 'verify_sms' && appleResult?.options && <><Select aria-label="电话号码" value={phone} disabled={blocked} onChange={e => {setPhone(e.target.value);setAppleError(null);setAppleForm(previous => ({...previous,code:''}))}}>{appleResult.options.phones.map(p => <option key={p.id} value={p.id}>{p.display}</option>)}</Select><Button type="button" variant="outline" disabled={blocked} loading={busy === 'send_sms'} loadingLabel="正在发送…" onClick={() => void explicitAppleAction('send_sms')}>发送短信</Button></>}
-              </div>
-              {!busy && appleAction === 'verify_device_code' && appleResult?.receipt?.action !== 'send_device_code' && <p>在受信任设备上允许登录，随后输入显示的验证码。</p>}
-              <Field label="6 位验证码"><Input required inputMode="numeric" autoComplete="one-time-code" maxLength={6} pattern="[0-9]{6}" value={appleForm.code} disabled={blocked} onChange={e => setAppleForm(previous => ({ ...previous, code: e.target.value }))} /></Field>
-            </>}
-          </AnimatedSection>}</AnimatePresence>
-        {intent.current && <p className="text-muted">会话确认后继续您已选择的{intent.current === 'sync-aliases' ? '同步隐私邮箱目录' : '开启自动创建'}。</p>}
-      </form>
-    </Modal>
-    <Modal open={keysOpen} onOpenChange={open => { if (!busy) { setKeysOpen(open); if (!open) { setKeys(null); setKeysSaved(false); setKeysRefreshFeedback(false) } } }} title="凭据待领取" description="读取不会清空队列。保存到可信位置后，再明确确认；确认不会删除邮箱或改变其状态。" wide footer={<>
-      <RefreshButton variant="outline" pending={busy === 'keys-load'} disabled={blocked} onRefresh={loadKeys} onBusyChange={setKeysRefreshFeedback} loadingLabel="正在查询…">重新查询</RefreshButton>
-      <Button disabled={blocked || !keysSaved || !keys?.length || !jsonlExport || recovery!==null || keys?.some(k=>!k.apiKey&&!k.bundle)} loading={busy === 'keys-ack'} loadingLabel="正在确认…" onClick={() => void ackKeys()}>确认已保存</Button>
-    </>}><div className="stack">
-      {Boolean(keysError) && <Alert error={keysError} attention="focus">{accountErrorHint(keysError)}</Alert>}
-      <RefreshRegion loading={busy === 'keys-load' || keysRefreshFeedback} label="正在读取凭据…"><div className="stack">{keys?.length ? <>
-        <p>本批 {keys.length} 条待领取记录。凭据仅在明确读取后用于复制，不在列表中显示。</p>
-        {keysMore&&<Alert tone="warning">当前批次最多1000条，保存并确认后重新查询余下记录。</Alert>}
-        <div className="row-actions">
-          <Button variant="outline" disabled={blocked} loading={busy === 'keys-reveal'} loadingLabel="正在读取…" onClick={()=>void revealKeys(false)}>读取取码凭据</Button>
-          <Button variant="outline" disabled={blocked||!keys.some(k=>k.delivery.bundle_available&&!k.revoked)} loading={busy === 'keys-reveal-full'} loadingLabel="正在读取…" onClick={()=>void revealKeys(true)}>读取已生成的完整凭据</Button>
-          {keys.some(k=>k.delivery.current&&!k.delivery.deleted&&k.delivery.lifecycle==='confirmed'&&!k.delivery.bundle_available&&!k.revoked)&&<Button variant="outline" disabled={blocked} loading={busy === 'keys-complete'} loadingLabel="正在补齐…" onClick={()=>void completeKeys()}>补齐缺少的完整凭据</Button>}
-        </div>
-        <div className="row-actions">{otpExport&&<CopyButton value={otpExport} label="复制取码格式" />}{imapExport&&<CopyButton value={imapExport} label="复制 IMAP/OAuth 格式" />}{jsonlExport&&<CopyButton value={jsonlExport} label="复制 JSONL 备份" />}</div>
-        <p className="text-muted">标准格式仅包含当前未撤销凭据。旧凭据可单独保存在 JSONL 备份中；归档、停用和待确认邮箱仍不能取件。</p>
-        <ul className="stack">{keys.map(key=><li key={key.delivery.delivery_key} className="detail-section">
-          <div className="detail-section-heading"><strong className="break-all">{key.delivery.address}</strong><Badge>{pendingKeyStatus(key)}</Badge></div>
-          <p className="text-muted">{key.delivery.label&&<>{key.delivery.label} · </>}{key.delivery.source_label} · {pendingKeyMaterialStatus(key)}</p>
-          <details className="operation-details"><summary>查看交付标识</summary><p className="mono">地址 #{key.delivery.address_id} · 代次 {key.delivery.generation} · {key.delivery.delivery_key}</p></details>
-        </li>)}</ul>
-        <label className="checkbox-label"><Checkbox checked={keysSaved} onCheckedChange={checked=>setKeysSaved(checked===true)} /><span>我已将本批所需凭据保存到可信位置</span></label>
-      </> : keys ? <Empty title={keysMore?'当前批次已确认':'没有待确认凭据'} description={keysMore?'请重新查询余下待领取记录。':'已签发的凭据仍可在邮箱列表按需复制。'} /> : <div className="min-h-24" />}</div></RefreshRegion>
-    </div></Modal>
+    <AppleAuthModal open={appleOpen} applePending={applePending} appleResult={appleResult} blocked={blocked} busy={busy} inFlightRecord={inFlightRecord} intent={intent.current} appleStep={appleStep} appleForm={appleForm} appleError={appleError} phone={phone} factor={factor} appleAction={appleAction} appleActionLabel={appleActionLabel} appleLoadingLabel={appleLoadingLabel} choosingTrust={choosingTrust} progressStep={progressStep} appleNeedsCode={appleNeedsCode} appleErrorTitle={appleErrorTitle} submittingApple={submittingApple} receiptError={receiptError} onClose={closeApple} onSubmit={submitApple} onExplicitAction={action => void explicitAppleAction(action)} onQuerySaved={() => void queryApple()} onRestartExpired={() => void restartExpiredApple()} onBackToLogin={() => { setAppleStep('login'); setAppleError(null); setAppleForm(previous => ({ ...previous, password: '', code: '' })) }} onFormChange={patch => setAppleForm(previous => ({ ...previous, ...patch }))} onFactorChange={next => { setFactor(next); setAppleError(null); setAppleForm(previous => ({ ...previous, code: '' })) }} onPhoneChange={next => { setPhone(next); setAppleError(null); setAppleForm(previous => ({ ...previous, code: '' })) }} />
+    <PendingKeysModal open={keysOpen} onOpenChange={open => { if (!busy) { setKeysOpen(open); if (!open) { setKeys(null); setKeysSaved(false); setKeysRefreshFeedback(false) } } }} keys={keys} keysMore={keysMore} keysSaved={keysSaved} keysError={keysError} busy={busy} blocked={blocked} recovery={recovery} keyExports={pendingKeyExports(keys ?? [], window.location.origin)} keysRefreshFeedback={keysRefreshFeedback} onLoad={() => void loadKeys()} onReveal={full => void revealKeys(full)} onComplete={() => void completeKeys()} onAck={() => void ackKeys()} onSavedChange={checked => setKeysSaved(checked)} onRefreshFeedbackChange={setKeysRefreshFeedback} />
   </div>
 }

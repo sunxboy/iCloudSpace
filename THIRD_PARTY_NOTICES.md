@@ -43,11 +43,11 @@ must retain the applicable notices.
 | `github.com/jackc/puddle/v2` | `v2.2.2` | MIT |
 | `github.com/microcosm-cc/bluemonday` | `v1.0.27` | BSD |
 | `github.com/yuin/goldmark` | `v1.8.6` | MIT |
-| `golang.org/x/crypto` | `v0.58.0` | BSD |
-| `golang.org/x/net` | `v0.62.0` | BSD |
-| `golang.org/x/sync` | `v0.24.0` | BSD |
-| `golang.org/x/sys` | `v0.49.0` | BSD |
-| `golang.org/x/text` | `v0.43.0` | BSD |
+| `golang.org/x/crypto` | `v0.60.0` | BSD |
+| `golang.org/x/net` | `v0.64.0` | BSD |
+| `golang.org/x/sync` | `v0.25.0` | BSD |
+| `golang.org/x/sys` | `v0.50.0` | BSD |
+| `golang.org/x/text` | `v0.44.0` | BSD |
 
 ### Go notice 1
 
@@ -432,12 +432,12 @@ SOFTWARE.
 
 ### Go notice 14
 
-- `golang.org/x/crypto@v0.58.0 / LICENSE`
-- `golang.org/x/net@v0.62.0 / LICENSE`
-- `golang.org/x/sync@v0.24.0 / LICENSE`
-- `golang.org/x/sys@v0.49.0 / LICENSE`
-- `golang.org/x/text@v0.43.0 / LICENSE`
-- `Go standard library and runtime (go1.26.10) / LICENSE`
+- `golang.org/x/crypto@v0.60.0 / LICENSE`
+- `golang.org/x/net@v0.64.0 / LICENSE`
+- `golang.org/x/sync@v0.25.0 / LICENSE`
+- `golang.org/x/sys@v0.50.0 / LICENSE`
+- `golang.org/x/text@v0.44.0 / LICENSE`
+- `Go standard library and runtime (go1.27.5) / LICENSE`
 
 ```text
 Copyright 2009 The Go Authors.

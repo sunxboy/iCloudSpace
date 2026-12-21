@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"time"
+
+	"icloudspace/internal/webassets"
 )
 
 // Documentation uses only build assets and the static protocol specification.
@@ -16,18 +18,20 @@ type PublicDocumentation struct {
 }
 
 func NewPublicDocumentation(directory string) (*PublicDocumentation, error) {
+	// The specification is generated from the hardcoded publicOpenAPI
+	// structure, not loaded from built resources; marshalling it cannot
+	// fail because of the web directory, so installation validation
+	// (webassets.Validate) correctly checks only the docs entry assets.
 	raw, err := json.Marshal(publicOpenAPI())
 	if err != nil {
 		return nil, err
 	}
-	ui, err := openPublicAssets(directory, "docs.html", "/docs")
+	bundle, err := webassets.OpenDocs(directory)
 	if err != nil {
-		return nil, err
+		return nil, ErrUI
 	}
-	page := make([]byte, 0, len(ui.index)+32)
-	page = append(page, ui.index[:ui.head]...)
-	page = append(page, []byte(`<base href="/docs/">`)...)
-	page = append(page, ui.index[ui.head:]...)
+	ui := &PublicViewerUI{bundle: bundle}
+	page := ui.bundle.Splice([]byte(`<base href="/docs/">`))
 	return &PublicDocumentation{specification: raw, page: page, ui: ui}, nil
 }
 

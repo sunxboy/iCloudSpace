@@ -5,15 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"html"
-	"io"
 	"net/http"
-	"net/url"
-	"os"
 	"path"
 	"strings"
 	"time"
 
-	nethtml "golang.org/x/net/html"
+	"icloudspace/internal/webassets"
 )
 
 var ErrUI = errors.New("httpapi: management assets or installed entry are invalid")
@@ -21,7 +18,7 @@ var ErrUI = errors.New("httpapi: management assets or installed entry are invali
 const ManagementUIPath = "/admin"
 
 type ManagementUI struct {
-	root     *os.Root
+	bundle   *webassets.Bundle
 	entry    string
 	index    []byte
 	previous string
@@ -46,11 +43,11 @@ func NewManagementUIWithRecovery(directory, entry, previous, recovery string) (*
 	if recovery == "" {
 		recovery = previous
 	}
-	if !validUIEntry(entry) {
+	if !webassets.ValidEntry(entry) {
 		return nil, ErrUI
 	}
 	for _, old := range []string{previous, recovery} {
-		if old != "" && (!validUIEntry(old) || old == entry || strings.HasPrefix(old, entry+"/") || strings.HasPrefix(entry, old+"/")) {
+		if old != "" && (!webassets.ValidEntry(old) || old == entry || strings.HasPrefix(old, entry+"/") || strings.HasPrefix(entry, old+"/")) {
 			return nil, ErrUI
 		}
 	}
@@ -60,51 +57,9 @@ func NewManagementUIWithRecovery(directory, entry, previous, recovery string) (*
 	return openManagementUI(directory, entry, previous, recovery)
 }
 
-func validUIEntry(entry string) bool {
-	if entry == "" || entry == "/" || entry[0] != '/' || strings.HasSuffix(entry, "/") || strings.ContainsAny(entry, "?#%{}\\\x00\r\n\t ") || strings.Contains(entry, "//") {
-		return false
-	}
-	for _, part := range strings.Split(entry, "/") {
-		if part == "." || part == ".." {
-			return false
-		}
-	}
-	if entry == "/api" || strings.HasPrefix(entry, "/api/") || entry == "/healthz" || entry == "/docs" || entry == "/openapi.json" || entry == "/oauth" || strings.HasPrefix(entry, "/oauth/") || entry == PublicViewerBase || strings.HasPrefix(entry, PublicViewerBase+"/") {
-		return false
-	}
-	return true
-}
-
 func openManagementUI(directory, entry, previous, recovery string) (*ManagementUI, error) {
-	root, err := os.OpenRoot(directory)
+	bundle, err := webassets.OpenManagement(directory, entry)
 	if err != nil {
-		return nil, ErrUI
-	}
-	failed := true
-	defer func() {
-		if failed {
-			root.Close()
-		}
-	}()
-	file, err := root.Open("index.html")
-	if err != nil {
-		return nil, ErrUI
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
-		return nil, ErrUI
-	}
-	index, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
-	if err != nil || len(index) > 1<<20 {
-		return nil, ErrUI
-	}
-	lower := bytes.ToLower(index)
-	head := uiHeadInsertion(index)
-	if head < 0 || bytes.Contains(lower, []byte("<base")) || bytes.Contains(lower, []byte(`id="space-runtime"`)) {
-		return nil, ErrUI
-	}
-	if !uiAssetsExist(root, index, entry) {
 		return nil, ErrUI
 	}
 	bootstrap, _ := json.Marshal(struct {
@@ -115,12 +70,7 @@ func openManagementUI(directory, entry, previous, recovery string) (*ManagementU
 		PreviousControlPath string `json:"previous_control_path,omitempty"`
 	}{1, entry, entry + "/api/control/v1", PublicMailBase, previousControlPath(recovery)})
 	injection := []byte(`<base href="` + html.EscapeString(entry+"/") + `"><script id="space-runtime" type="application/json">` + string(bootstrap) + `</script>`)
-	bound := make([]byte, 0, len(index)+len(injection))
-	bound = append(bound, index[:head]...)
-	bound = append(bound, injection...)
-	bound = append(bound, index[head:]...)
-	failed = false
-	return &ManagementUI{root: root, entry: entry, index: bound, previous: previous}, nil
+	return &ManagementUI{bundle: bundle, entry: entry, index: bundle.Splice(injection), previous: previous}, nil
 }
 
 func previousControlPath(previous string) string {
@@ -130,81 +80,11 @@ func previousControlPath(previous string) string {
 	return previous + "/api/control/v1"
 }
 
-// Base and runtime data must precede every relative script/link request. A
-// tokenizer locates the real start tag without matching a comment or script.
-func uiHeadInsertion(index []byte) int {
-	tokenizer := nethtml.NewTokenizer(bytes.NewReader(index))
-	offset := 0
-	for {
-		kind := tokenizer.Next()
-		offset += len(tokenizer.Raw())
-		if kind == nethtml.ErrorToken {
-			return -1
-		}
-		if kind == nethtml.StartTagToken {
-			name, _ := tokenizer.TagName()
-			if bytes.EqualFold(name, []byte("head")) {
-				return offset
-			}
-		}
-	}
-}
-
-func uiAssetsExist(root *os.Root, index []byte, entry string) bool {
-	document, err := nethtml.Parse(bytes.NewReader(index))
-	if err != nil {
-		return false
-	}
-	scripts := 0
-	var visit func(*nethtml.Node) bool
-	visit = func(node *nethtml.Node) bool {
-		if node.Type == nethtml.ElementNode && (node.Data == "script" || node.Data == "link") {
-			for _, attribute := range node.Attr {
-				if node.Data == "script" && attribute.Key != "src" || node.Data == "link" && attribute.Key != "href" {
-					continue
-				}
-				if node.Data == "script" {
-					scripts++
-				}
-				u, err := url.Parse(attribute.Val)
-				if err != nil || u.IsAbs() || u.Host != "" {
-					return false
-				}
-				reference := strings.TrimPrefix(u.Path, "./")
-				if strings.HasPrefix(reference, "/") {
-					if !strings.HasPrefix(reference, entry+"/") {
-						return false
-					}
-					reference = strings.TrimPrefix(reference, entry+"/")
-				}
-				if reference == "" || path.Clean(reference) != reference || strings.Contains(reference, "\\") {
-					return false
-				}
-				file, err := root.Open(reference)
-				if err != nil {
-					return false
-				}
-				info, err := file.Stat()
-				file.Close()
-				if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-					return false
-				}
-			}
-		}
-		for child := node.FirstChild; child != nil; child = child.NextSibling {
-			if !visit(child) {
-				return false
-			}
-		}
-		return true
-	}
-	return visit(document) && scripts > 0
-}
 func (ui *ManagementUI) Close() error {
-	if ui == nil || ui.root == nil {
+	if ui == nil {
 		return nil
 	}
-	return ui.root.Close()
+	return ui.bundle.Close()
 }
 func (ui *ManagementUI) Register(mux *http.ServeMux) {
 	mux.Handle(ui.entry, ui)
@@ -264,7 +144,7 @@ func (ui *ManagementUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		file, err := ui.root.Open(relative)
+		file, err := ui.bundle.Open(relative)
 		if err == nil {
 			defer file.Close()
 			info, e := file.Stat()

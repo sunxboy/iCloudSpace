@@ -1,8 +1,14 @@
 import { decodeIdentifier } from './contracts.ts'
 import { mailoutKey } from './mailout-contracts.ts'
 import { handoffEntryReference, previousControlBase } from './entry-handoff.ts'
+import { ClientStateError, clientStateControlBase } from './client-state-core.ts'
+import type { ClientStateStorage } from './client-state-core.ts'
 
-export type ClientStateStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
+// Re-exported from the shared leaf module so existing importers of this
+// module (account-recovery, accounts, mail/composition, …) are untouched.
+export { ClientStateError, clientStateControlBase } from './client-state-core.ts'
+export type { ClientStateStorage } from './client-state-core.ts'
+
 export interface PreservedClientState { readonly key: string; readonly value: string }
 export interface CompositionRecord { readonly version: 1; readonly address_id: string; readonly context_key?: string; readonly submission_key?: string }
 export interface CompositionRecovery {
@@ -12,14 +18,6 @@ export interface CompositionRecovery {
   readonly blocked: boolean
   readonly error: ClientStateError | null
   readonly preserved: readonly PreservedClientState[]
-}
-
-export class ClientStateError extends Error {
-  readonly code: string
-  constructor(code: string) {
-    super('Browser storage could not safely preserve the original operation. Keep its original reference and query it.')
-    this.name = 'ClientStateError'; this.code = code
-  }
 }
 
 /** Acquisition is deliberately inside the caller-supplied function: even the
@@ -32,11 +30,6 @@ export function safeBrowserStorage(acquire: () => ClientStateStorage): ClientSta
     setItem(key, value) { if (!storage) throw new ClientStateError('storage_unavailable'); storage.setItem(key, value) },
     removeItem(key) { if (!storage) throw new ClientStateError('storage_unavailable'); storage.removeItem(key) },
   }
-}
-
-export function clientStateControlBase(value: string): string {
-  if (typeof value !== 'string' || !value.startsWith('/') || !value.endsWith('/api/control/v1') || /[?#%{}\\\s\p{Cc}]/u.test(value) || value.includes('//') || value.split('/').some(part => part === '.' || part === '..')) throw new ClientStateError('storage_scope_invalid')
-  return value
 }
 
 export function compositionStorageKey(controlBase: string, addressID: string): string {

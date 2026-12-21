@@ -1,28 +1,11 @@
 import type { AddressMetadata } from '../control/address-contracts.ts'
+import { aliasViewPath } from '../lib/alias-routes.ts'
+import type { AliasView } from '../lib/alias-routes.ts'
 export type ArchiveFilter = '' | 'false' | 'true'
-export type AliasView = 'current' | 'archived'
 
 export function aliasViewArchiveFilter(view: AliasView): ArchiveFilter {
   return view === 'archived' ? 'true' : 'false'
 }
-
-export function aliasViewPath(view: AliasView, params = new URLSearchParams()) {
-  const query = new URLSearchParams(params)
-  query.delete('archived')
-  const path = view === 'archived' ? '/aliases/archived' : '/aliases'
-  return query.size ? `${path}?${query}` : path
-}
-
-// Sidebar folders are destinations in the current mailbox space. Filtering an
-// archive by group remains available in that page's own filter controls.
-export function aliasGroupPath(groupId: string, params = new URLSearchParams()) {
-  const query = new URLSearchParams(params)
-  query.delete('manageGroups')
-  query.delete('page')
-  groupId ? query.set('groupId', groupId) : query.delete('groupId')
-  return aliasViewPath('current', query)
-}
-
 // Existing directory notices and bookmarks may still carry the former filter.
 // Navigation keeps their source/group scope without issuing a business request.
 export function legacyAliasArchivePath(params: URLSearchParams) {

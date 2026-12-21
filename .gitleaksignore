@@ -1,0 +1,25 @@
+# .gitleaksignore — triaged false positives (Cycle 1, 2026-12-11;
+# dist entries removed in Cycle 2, 2026-12-11)
+# Each line is a gitleaks fingerprint (file:rule:line) for a finding that
+# was individually re-verified as a false positive. NEVER add a real
+# secret here. Re-verify on every gitleaks version bump.
+#
+# 1. backend/internal/provider/apple/auth.go:14 — widgetKey is a documented
+#    public iCloud OAuth widget identifier (protocol constant, grants no
+#    account access; see the in-code comment above the const).
+backend/internal/provider/apple/auth.go:generic-api-key:14
+# 2-5. frontend/src/docs/content.ts:4-7 — API docs examples using literal
+#    placeholders (Bearer YOUR_API_KEY, api_key=YOUR_RECENT_TOKEN). The
+#    doc text itself says all examples use placeholder values.
+frontend/src/docs/content.ts:curl-auth-header:4
+frontend/src/docs/content.ts:curl-auth-header:5
+frontend/src/docs/content.ts:curl-auth-header:6
+frontend/src/docs/content.ts:curl-auth-header:7
+# Former entries 6-10 (frontend/dist/assets/docs-*.js, workspace-*.js)
+# REMOVED in Cycle 2: the vite build run during that cycle's verification
+# regenerated dist/ with new content hashes, the fingerprints went stale,
+# and the same 5 triaged false positives re-reported (gitleaks 10 -> 0
+# in Cycle 1, back to 5 in iter3 — same rules, same lines, re-verified
+# as the same false positives). The durable fix is the path allowlist
+# in .gitleaks.toml ([allowlist] paths = frontend/dist/), which keeps
+# working across rebuilds. Do NOT re-add dist fingerprints here.

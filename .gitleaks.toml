@@ -1,0 +1,27 @@
+# Gitleaks config for iCloudSpace (eval-loop Cycle 2, 2026-12-11).
+#
+# Extends the default rule set — [extend] useDefault keeps every
+# built-in rule active (verified: a config with only this section
+# still reports the docs-placeholder findings). The only addition is
+# a path allowlist for frontend/dist/: vite build output (gitignored,
+# content-hash filenames). Its placeholder strings (docs examples,
+# one minified-JS pattern match) are the same triaged false positives
+# previously allowlisted by fingerprint in .gitleaksignore — but
+# fingerprints embed the vite content hash and go stale on every
+# rebuild, so the path allowlist is the durable form.
+#
+# RESIDUAL RISK (fresh-context review, Cycle 2 — MINOR, accepted with
+# this note): the allowlist is path-scoped, not rule-scoped, so it
+# exempts every rule for files under frontend/dist/. A secret that
+# exists ONLY in build output — e.g. an env value baked into minified
+# JS by vite and appearing literally nowhere in source — would now be
+# missed. Source files are still scanned, so anything baked from
+# source is caught at the source. RE-TRIAGE this allowlist on every
+# gitleaks version bump, and whenever the build starts emitting new
+# asset types or new placeholder-like strings under frontend/dist/.
+# Do not extend it to any source path.
+[extend]
+useDefault = true
+
+[allowlist]
+paths = ['''frontend/dist/''']
