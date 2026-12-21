@@ -180,20 +180,25 @@ export function AliasList({ accountId, embedded = false, view = 'current' }: { a
   const hasFilters = hasAliasFilters(query, groupId, scope, withoutMail)
   const emptyTexts = aliasEmptyTexts(archived, hasFilters)
   const columns = buildAliasColumns({
-    embedded, archived, stale: rows.stale, blocked, aliases, selected, allSelected, selection,
-    groups: groups.data || [], accountName, groupName,
-    onSelectAll: checked => setSelection(checked ? new Set(aliases.map(row => row.id)) : new Set()),
-    onToggleSelection: (row, checked) => setSelection(current => {
-      const next = new Set(current)
-      if (checked) next.add(row.id)
-      else next.delete(row.id)
-      return next
-    }),
-    onOpenCredential: ops.setCredentialAlias,
-    onMove: moveAliases,
-    onCopyOtp: row => copyAliases('otp', [row.id]),
-    onOpenMail: ops.setMailAlias,
-    onCompose: ops.setComposeAlias,
+    view: { embedded, archived, stale: rows.stale, blocked },
+    selection: {
+      aliases, selected, allSelected, selection,
+      onSelectAll: checked => setSelection(checked ? new Set(aliases.map(row => row.id)) : new Set()),
+      onToggleSelection: (row, checked) => setSelection(current => {
+        const next = new Set(current)
+        if (checked) next.add(row.id)
+        else next.delete(row.id)
+        return next
+      }),
+    },
+    names: { groups: groups.data || [], accountName, groupName },
+    actions: {
+      onOpenCredential: ops.setCredentialAlias,
+      onMove: moveAliases,
+      onCopyOtp: row => copyAliases('otp', [row.id]),
+      onOpenMail: ops.setMailAlias,
+      onCompose: ops.setComposeAlias,
+    },
   })
   const listActions = (
     <AliasListActions
@@ -220,23 +225,16 @@ export function AliasList({ accountId, embedded = false, view = 'current' }: { a
       />
       <AliasFilterBar
         archived={archived}
-        accountId={accountId}
-        queryDraft={queryDraft}
-        onQueryDraft={setQueryDraft}
-        onSearch={search}
-        onReset={resetFilters}
-        selectedAccount={selectedAccount}
-        accountOptions={accountOptions}
-        onSelectAccount={selectAccount}
-        showAccountSearch={showAccountSearch}
-        onToggleAccountSearch={() => setShowAccountSearch(!showAccountSearch)}
-        accountSearch={accountSearch}
-        onAccountSearch={setAccountSearch}
-        groupId={groupId}
-        groups={groups.data || []}
-        onChangeGroup={changeGroup}
-        withoutMail={withoutMail}
-        onWithoutMail={setWithoutMail}
+        search={{ queryDraft, onQueryDraft: setQueryDraft, onSearch: search, onReset: resetFilters }}
+        account={{
+          accountId, selectedAccount, accountOptions, onSelectAccount: selectAccount,
+          showAccountSearch, onToggleAccountSearch: () => setShowAccountSearch(!showAccountSearch),
+          accountSearch, onAccountSearch: setAccountSearch,
+        }}
+        filters={{
+          groupId, groups: groups.data || [], onChangeGroup: changeGroup,
+          withoutMail, onWithoutMail: setWithoutMail,
+        }}
       />
       <AliasListAlert
         rowsError={rows.error}
@@ -258,25 +256,17 @@ export function AliasList({ accountId, embedded = false, view = 'current' }: { a
         onClearSelection={() => setSelection(new Set())}
       />
       <AliasListTable
-        dataKey={rows.dataKey}
-        stale={rows.stale}
-        loading={rows.loading}
-        refreshing={rows.refreshing}
-        manualRefreshing={rows.manualRefreshing}
-        initialLoadingVisible={rows.initialLoadingVisible}
-        hasData={Boolean(rows.data)}
-        aliases={aliases}
-        columns={columns}
-        size={size}
-        selection={selection}
-        hasError={Boolean(rows.error)}
-        emptyTitle={emptyTexts.title}
-        emptyDescription={emptyTexts.description}
-        hasFilters={hasFilters}
-        embedded={embedded}
-        archived={archived}
-        onRefresh={rows.refresh}
-        onReset={resetFilters}
+        transition={{
+          dataKey: rows.dataKey, stale: rows.stale, loading: rows.loading,
+          refreshing: rows.refreshing, manualRefreshing: rows.manualRefreshing,
+          initialLoadingVisible: rows.initialLoadingVisible,
+        }}
+        body={{ hasData: Boolean(rows.data), aliases, columns, size, selection }}
+        empty={{
+          hasError: Boolean(rows.error), emptyTitle: emptyTexts.title,
+          emptyDescription: emptyTexts.description, hasFilters,
+          embedded, archived, onRefresh: rows.refresh, onReset: resetFilters,
+        }}
       />
       <Pagination page={size === 0 ? 1 : page} size={size} total={total} disabled={rows.stale} onPage={setPage} onSize={setSize} />
       {archived && <HistoricalRemovals key={scope} sourceID={scope} />}

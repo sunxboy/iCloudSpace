@@ -80,18 +80,25 @@ function AliasEmptyPlaceholder(props: {
   )
 }
 
-export function AliasListTable(props: {
+/** Refresh/transition state consumed by TableTransition. */
+export interface AliasTableTransition {
   dataKey: string | null
   stale: boolean
   loading: boolean
   refreshing: boolean
   manualRefreshing: boolean
   initialLoadingVisible: boolean
+}
+/** Row data consumed by the table body. */
+export interface AliasTableBodyData {
   hasData: boolean
   aliases: Alias[]
   columns: AliasColumn[]
   size: number
   selection: Set<string>
+}
+/** Empty/error placeholder slice. */
+export interface AliasTableEmpty {
   hasError: boolean
   emptyTitle: string
   emptyDescription: string
@@ -100,41 +107,47 @@ export function AliasListTable(props: {
   archived: boolean
   onRefresh: () => void
   onReset: () => void
+}
+
+export function AliasListTable({ transition, body, empty }: {
+  transition: AliasTableTransition
+  body: AliasTableBodyData
+  empty: AliasTableEmpty
 }) {
   return (
     <TableTransition
-      dataKey={props.dataKey}
-      stale={props.stale}
-      pending={props.loading}
-      refreshing={props.refreshing}
-      manualRefreshing={props.manualRefreshing}
-      initialLoadingVisible={props.initialLoadingVisible}
+      dataKey={transition.dataKey}
+      stale={transition.stale}
+      pending={transition.loading}
+      refreshing={transition.refreshing}
+      manualRefreshing={transition.manualRefreshing}
+      initialLoadingVisible={transition.initialLoadingVisible}
       label="正在更新邮箱列表"
     >
-      {props.loading && !props.hasData
-        ? <TablePlaceholder columns={props.columns} loading rowHeight={88} label="正在读取邮箱…" />
-        : props.aliases.length
+      {transition.loading && !body.hasData
+        ? <TablePlaceholder columns={body.columns} loading rowHeight={88} label="正在读取邮箱…" />
+        : body.aliases.length
           ? (
             <AliasTableBody
-              aliases={props.aliases}
-              columns={props.columns}
-              size={props.size}
-              loading={props.loading}
-              selection={props.selection}
+              aliases={body.aliases}
+              columns={body.columns}
+              size={body.size}
+              loading={transition.loading}
+              selection={body.selection}
             />
           )
           : (
             <AliasEmptyPlaceholder
-              columns={props.columns}
-              hasError={props.hasError}
-              emptyTitle={props.emptyTitle}
-              emptyDescription={props.emptyDescription}
-              hasFilters={props.hasFilters}
-              embedded={props.embedded}
-              archived={props.archived}
-              refreshPending={props.loading || props.manualRefreshing}
-              onRefresh={props.onRefresh}
-              onReset={props.onReset}
+              columns={body.columns}
+              hasError={empty.hasError}
+              emptyTitle={empty.emptyTitle}
+              emptyDescription={empty.emptyDescription}
+              hasFilters={empty.hasFilters}
+              embedded={empty.embedded}
+              archived={empty.archived}
+              refreshPending={transition.loading || transition.manualRefreshing}
+              onRefresh={empty.onRefresh}
+              onReset={empty.onReset}
             />
           )}
     </TableTransition>

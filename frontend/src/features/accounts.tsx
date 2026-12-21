@@ -23,6 +23,7 @@ import { ApplePanel } from './accounts/apple-panel'
 import { AppleAuthModal, type AppleResumeIntent } from './accounts/apple-auth-modal'
 import { useAppleAuth } from './accounts/use-apple-auth'
 import { PendingKeysModal } from './accounts/pending-keys-modal'
+import { AccountFormPanel, SourceChangeModal } from './accounts/account-form-fields'
 import { usePendingKeys } from './accounts/use-pending-keys'
 import { DetailBanners } from './accounts/detail-banners'
 import { ConfirmOverlay, AddAliasOverlay } from './accounts/detail-overlays'
@@ -135,8 +136,8 @@ export function AccountFormPage() {
   async function queryCandidate(){if(!uncertain||busy)return;setBusy(true);try{const result=await control.accounts.queryUnknownResource(uncertain);if(result&&formMounted.current){toast('已读取候选主号，请核对实际设置。','success');navigate(`/accounts/${result.result.id}`)}else setError(new Error('服务器未提供可查询的候选主号 ID。请先从主号列表核对本次结果，不要重新提交。'))}catch(error){setError(error)}finally{if(formMounted.current)setBusy(false)}}
   return <div className="stack"><PageHeader eyebrow="WORKSPACE / ACCOUNTS" title={id ? '编辑主号' : '添加主号'} description="配置用于收取邮件的 IMAP 来源。Apple 网页登录在主号详情中单独管理。" actions={<Button variant="ghost" onClick={() => navigate(id ? `/accounts/${id}` : '/accounts')}><ArrowLeft size={14} /> 返回</Button>} />
     {id && account.error && <Alert context="read" error={account.error} />}
-    {id && !baseline ? <Panel>{(account.loading || account.manualRefreshing) && <Loading label="正在读取主号设置…" />}{account.error && <RefreshButton variant="outline" pending={account.loading || account.manualRefreshing} onRefresh={account.refresh} loadingLabel="重新读取中…">重新读取</RefreshButton>}</Panel> : <form className="stack" onSubmit={submit}><Panel title="邮箱来源" description="支持直连 iCloud、iCloud 转发至第三方 IMAP，以及自定义域名邮箱。"><div className="grid-2"><Field label="备注"><Input value={form.name} maxLength={80} disabled={busy} onChange={e => field('name', e.target.value)} placeholder="例如：个人主号" /></Field><Field label="邮箱类型" description={lockedIdentity ? '已有隐私邮箱，不能更改邮箱模式、身份或后缀。' : undefined}><Select disabled={busy || lockedIdentity} value={form.mailboxType} onChange={e => field('mailboxType', e.target.value)}><option value="icloud">iCloud 隐私邮箱</option><option value="custom">自定义邮箱</option></Select></Field>{isCustom ? <Field label="邮箱后缀" description="同一后缀只能配置一个主号。随机地址会在此后缀下生成。"><Input required disabled={busy || lockedIdentity} value={form.emailSuffix} onChange={e => field('emailSuffix', e.target.value)} placeholder="example.com" /></Field> : <Field label="iCloud 主号邮箱"><Input required type="email" disabled={busy || lockedIdentity} value={form.email} onChange={e => field('email', e.target.value)} placeholder="name@icloud.com" autoComplete="email" /></Field>}<Field label="实际收件邮箱" description="填写邮件最终投递的邮箱地址；它与 Apple ID 和 IMAP 登录用户名分别保存。"><Input required type="email" disabled={busy||lockedIdentity} value={form.receivingAddress} onChange={e=>field('receivingAddress',e.target.value)} /></Field>{!isCustom && <Field label="Apple 服务区域"><Select disabled={busy||lockedIdentity} value={form.appleRegion} onChange={e=>{if(e.target.value==='global'||e.target.value==='china')field('appleRegion',e.target.value)}}><option value="global">全球</option><option value="china">中国大陆</option></Select></Field>}<Field label="IMAP 用户名" description="如经第三方转发，填写最终物理投递邮箱的 IMAP 登录身份。"><Input required disabled={busy} value={form.imapUsername} onChange={e => {const value=e.target.value;setForm(previous=>({...previous,imapUsername:value,receivingAddress:previous.receivingAddress||(emailPattern.test(value)?value:'')}))}} autoComplete="username" /></Field><Field label="IMAP 主机" description="填写主机名或 IP，不包含协议、端口或路径。"><Input required disabled={busy} value={form.imapHost} onChange={e => field('imapHost', e.target.value)} /></Field><Field label="IMAP 端口" description="使用隐式 TLS，默认 993。"><Input required type="number" min={1} max={65535} disabled={busy} value={form.imapPort} onChange={e => field('imapPort', e.target.value)} /></Field><Field label={genericPassword ? 'IMAP 密码' : 'App 专用密码'} description={id ? '留空保留原密码；密码不会回显。' : '密码加密保存，不会在页面回显。'}><Input type="password" disabled={busy} required={!id} value={form.imapPassword} onChange={e => field('imapPassword', e.target.value)} autoComplete="new-password" /></Field></div><div className="notice"><strong>{receiveLabel(form)}</strong><p className="text-muted">{isCustom ? '按原始收件标头识别自定义地址，不调用 Apple 目录与创建接口。' : genericPassword ? '邮箱类型保持 iCloud；从第三方 IMAP 读取转发邮件，需保留可验证的原始投递标头。' : '按 Apple 原始投递标头匹配隐私邮箱；这里使用 App 专用密码。'}</p></div>{id && <label className="checkbox-label"><Switch checked={form.enabled} disabled={busy} onCheckedChange={checked => field('enabled', checked)} aria-label="启用主号同步" /><span>启用主号同步<small className="text-muted" style={{ display: 'block' }}>停用后，所属隐私邮箱的全部取件凭据立即失效。</small></span></label>}</Panel>{Boolean(error) && <Alert error={error} attention="focus">{accountErrorHint(error)}</Alert>}{uncertain && <Alert tone="warning"><div className="stack"><span>本次保存未确认，请保留原结果并查询候选主号，不能重新提交。</span><Button type="button" variant="outline" disabled={busy} loading={busy} loadingLabel="正在读取…" onClick={()=>void queryCandidate()}>查询候选主号</Button></div></Alert>}<div className="row-actions"><Button type="submit" disabled={busy||uncertain!==null} loading={busy} loadingLabel="正在保存…">保存主号</Button><Button type="button" variant="outline" disabled={busy} onClick={() => navigate(id ? `/accounts/${id}` : '/accounts')}>取消</Button></div></form>}
-    <Modal open={Boolean(pending)} onOpenChange={open => { if (!open && !busy) setPending(null) }} title="确认切换 IMAP 来源" description="确认后建立新的收件来源代际。历史邮件保留，旧来源工作不能推进新游标；请核对实际收件邮箱、IMAP 主机和登录身份。" footer={<><Button variant="outline" disabled={busy} onClick={() => setPending(null)}>取消</Button><Button variant="destructive" disabled={busy} loading={busy} loadingLabel="正在切换…" onClick={() => pending && void save(pending)}>确认切换</Button></>}><div className="stack"><div className="notice"><small className="text-muted">旧来源</small><p className="mono">{baseline?.imapUsername} · {baseline && formatIMAPEndpoint(baseline)}</p></div><div className="notice"><small className="text-muted">新来源</small><p className="mono">{pending?.endpoint?.username} · {pending?.endpoint && formatIMAPEndpoint(pending.endpoint.host, pending.endpoint.port)}</p></div></div></Modal>
+    {id && !baseline ? <Panel>{(account.loading || account.manualRefreshing) && <Loading label="正在读取主号设置…" />}{account.error && <RefreshButton variant="outline" pending={account.loading || account.manualRefreshing} onRefresh={account.refresh} loadingLabel="重新读取中…">重新读取</RefreshButton>}</Panel> : <form className="stack" onSubmit={submit}><AccountFormPanel state={{ form, busy, isCustom, genericPassword, lockedIdentity, isEdit: Boolean(id), onField: field, onImapUsername: value => setForm(previous => ({ ...previous, imapUsername: value, receivingAddress: previous.receivingAddress || (emailPattern.test(value) ? value : '') })) }} />{Boolean(error) && <Alert error={error} attention="focus">{accountErrorHint(error)}</Alert>}{uncertain && <Alert tone="warning"><div className="stack"><span>本次保存未确认，请保留原结果并查询候选主号，不能重新提交。</span><Button type="button" variant="outline" disabled={busy} loading={busy} loadingLabel="正在读取…" onClick={()=>void queryCandidate()}>查询候选主号</Button></div></Alert>}<div className="row-actions"><Button type="submit" disabled={busy||uncertain!==null} loading={busy} loadingLabel="正在保存…">保存主号</Button><Button type="button" variant="outline" disabled={busy} onClick={() => navigate(id ? `/accounts/${id}` : '/accounts')}>取消</Button></div></form>}
+    <SourceChangeModal pending={pending} baseline={baseline} busy={busy} onClose={() => setPending(null)} onConfirm={() => pending && void save(pending)} />
   </div>
 }
 
@@ -187,19 +188,23 @@ export function AccountDetailPage() {
   const applePending = visibleRecoveries.filter(record => record.kind === 'provider').at(-1)
   const blocked = Boolean(busy) || recovery !== null || recoverySnapshot.blocked || visibleRecoveries.length > 0
   const appleAuth = useAppleAuth({
-    accountId: id, providerSessions: control.providerSessions,
-    appleSession: apple, accountEmail: account?.email, busy, blocked,
-    applePending, inFlightRecord, knownProviderRef, intentRef: intent,
-    run, prepareSaved, settleSaved, alive, refreshSavedRecovery,
-    querySaved: original => querySaved(original),
-    resume: next => resumeAfterConfirmedAuth(next),
-    onRefresh: () => resource.refresh(), toast,
-    setActionError, setRecovery, setSummary, recoveryStore,
-    queryProviderRecord: async record => {
-      if (!recoveryActions) throw new ClientStateError('account_session_unconfirmed')
-      const result = await recoveryActions.query(control, record, secretReads.current.signal)
-      if (result.kind !== 'provider') throw new Error('还有另一笔认证请求需要单独核对。')
-      return result
+    account: { id, appleSession: apple, accountEmail: account?.email },
+    page: { busy, blocked, applePending, inFlightRecord },
+    recovery: {
+      knownProviderRef, intentRef: intent, prepareSaved, settleSaved,
+      refreshSavedRecovery, querySaved: original => querySaved(original), recoveryStore,
+      queryProviderRecord: async record => {
+        if (!recoveryActions) throw new ClientStateError('account_session_unconfirmed')
+        const result = await recoveryActions.query(control, record, secretReads.current.signal)
+        if (result.kind !== 'provider') throw new Error('还有另一笔认证请求需要单独核对。')
+        return result
+      },
+    },
+    host: {
+      providerSessions: control.providerSessions, run, alive,
+      resume: next => resumeAfterConfirmedAuth(next),
+      onRefresh: () => resource.refresh(), toast,
+      setActionError, setRecovery, setSummary,
     },
   })
   function refreshSavedRecovery() {
@@ -246,10 +251,12 @@ export function AccountDetailPage() {
   }
   function opsContext(): DetailQueryContext {
     return {
-      control, id, account, schedule, authenticated, run, alive, prepareSaved, settleSaved,
-      apple: appleAuth, toast, refresh: () => resource.refresh(), changed,
-      setSummary, setConfirm, setAddOpen, setAliasDraft, setActionError, setRecovery, setSourceSecret,
-      recoveryActions, secretSignal: () => secretReads.current.signal, intentRef: intent, pendingKeys,
+      view: { control, id, account, schedule, authenticated },
+      guard: { run, alive, prepareSaved, settleSaved },
+      apple: appleAuth,
+      notify: { toast, refresh: () => resource.refresh(), changed },
+      setters: { setSummary, setConfirm, setAddOpen, setAliasDraft, setActionError, setRecovery, setSourceSecret },
+      query: { recoveryActions, secretSignal: () => secretReads.current.signal, intentRef: intent, pendingKeys },
     }
   }
   async function syncAliases() { await syncAliasesOp(opsContext()) }
@@ -267,13 +274,18 @@ export function AccountDetailPage() {
   return <div className="stack"><PageHeader eyebrow={<Link className="text-link" to="/accounts">WORKSPACE / ACCOUNTS</Link>} title={accountIdentity(account)} description={account.name || '管理连接、Apple 会话与所属隐私邮箱。'} actions={<><Button variant="outline" disabled={blocked || !account.enabled || account.syncProgress?.active} aria-busy={busy === 'mail-sync' || !!account.syncProgress?.active} onClick={() => void syncMail()}><RefreshIcon refreshing={busy === 'mail-sync' || !!account.syncProgress?.active} size={14} />{busy === 'mail-sync' || account.syncProgress?.active ? '同步处理中' : '同步邮件'}</Button><Button variant="secondary" asChild><Link to={`/accounts/${id}/edit`}>编辑主号</Link></Button></>} />
     <DetailBanners accountId={id} busy={busy} errors={{ action: actionError, resource: resource.error, read: resource.data?.errors, actionSuppressed: Boolean(confirm) || addOpen }} recovery={recovery} saved={{ blocked: recoverySnapshot.blocked, records: visibleRecoveries, appleOpen: appleAuth.open }} actions={{ onQueryRecovery: () => void queryRecovery(), onRefreshSavedRecovery: refreshSavedRecovery, onQuerySaved: original => void querySaved(original) }} />
     <ImapPanel account={account} id={id} custom={custom} authenticated={authenticated} blocked={blocked} busy={busy} sourceSecret={sourceSecret} onRevealSource={() => void revealSource()} onCloseSecret={() => setSourceSecret(null)} />
-    <ApplePanel account={account} custom={custom} apple={apple ?? null} applePending={applePending} schedule={schedule ?? null} summary={summary} id={id} authenticated={authenticated} blocked={blocked} busy={busy} count={count} onCountChange={setCount} onSyncAliases={() => void syncAliases()} onSetAuto={enabled => void setAuto(enabled)} onOpenApple={() => appleAuth.openApple()} onDisconnect={() => { setActionError(null); setConfirm('disconnect') }} onCreateAppleAlias={() => { setAppleCreate(true); setAliasDraft({ address: '', label: '' }); setAddOpen(true) }} onLoadKeys={() => void pendingKeys.load()} onResolveAttempt={() => void resolveAttempt()} onGenerate={() => void generate()} />
+    <ApplePanel session={{ account, custom, apple: apple ?? null, applePending, authenticated, id }} gate={{ blocked, busy }} actions={{ onSyncAliases: () => void syncAliases(), onOpenApple: () => appleAuth.openApple(), onDisconnect: () => { setActionError(null); setConfirm('disconnect') }, onCreateAppleAlias: () => { setAppleCreate(true); setAliasDraft({ address: '', label: '' }); setAddOpen(true) } }} auto={{ schedule: schedule ?? null, summary, onSetAuto: enabled => void setAuto(enabled), onLoadKeys: () => void pendingKeys.load(), onResolveAttempt: () => void resolveAttempt() }} customForm={{ count, onCountChange: setCount, onGenerate: () => void generate() }} />
     <Panel title="所属隐私邮箱" description="搜索、分组、复制、轮换、停用和发信均使用当前主号范围。" actions={<Button variant="outline" disabled={blocked} onClick={() => { setAliasDraft({ address: '', label: '' }); setAppleCreate(false); setActionError(null); setAddOpen(true) }}><Plus size={14} /> 手动登记</Button>}><AliasList accountId={id} embedded /></Panel>
     <Panel title="主号操作" description="停用会阻止所属邮箱取件。删除主号会撤销本地访问并进入可查询的清理流程。远端 Apple 账号与邮箱保持。"><div className="row-actions"><Button variant="outline" disabled={blocked} onClick={() => { setActionError(null); setConfirm(account.enabled ? 'disable' : 'enable') }}>{account.enabled ? '停用主号' : '启用主号'}</Button><Button variant="destructive" disabled={blocked} onClick={() => setConfirm('delete')}>删除主号</Button></div></Panel>
     <ConfirmOverlay confirm={confirm} account={account} blocked={blocked} busy={busy} actionError={actionError} onClose={() => setConfirm(null)} onConfirm={() => void confirmAction()} />
     {confirm === 'delete' && <LocalCleanupDialog key={id} sourceID={id} revision={account.raw.revision} confirmation={account.raw.address_namespace} onClose={() => setConfirm(null)} onAccepted={() => { changed(id); navigate('/accounts', { replace: true }) }} />}
     <AddAliasOverlay open={addOpen} appleCreate={appleCreate} custom={custom} account={account} draft={aliasDraft} blocked={blocked} busy={busy} actionError={actionError} onOpenChange={setAddOpen} onSubmit={addAlias} onDraftChange={setAliasDraft} />
     <AppleAuthModal {...appleAuth.modalProps} />
-    <PendingKeysModal open={pendingKeys.open} onOpenChange={open => pendingKeys.handleOpenChange(open, busy)} keys={pendingKeys.keys} keysMore={pendingKeys.more} keysSaved={pendingKeys.saved} keysError={pendingKeys.error} busy={busy} blocked={blocked} recovery={recovery} keyExports={pendingKeys.exports} keysRefreshFeedback={pendingKeys.refreshFeedback} onLoad={() => void pendingKeys.load()} onReveal={full => void pendingKeys.reveal(full)} onComplete={() => void pendingKeys.complete()} onAck={() => void pendingKeys.ack()} onSavedChange={checked => pendingKeys.setSaved(checked)} onRefreshFeedbackChange={pendingKeys.setRefreshFeedback} />
+    <PendingKeysModal
+      dialog={{ open: pendingKeys.open, onOpenChange: open => pendingKeys.handleOpenChange(open, busy) }}
+      batch={{ keys: pendingKeys.keys, more: pendingKeys.more, saved: pendingKeys.saved, error: pendingKeys.error, exports: pendingKeys.exports }}
+      state={{ busy, blocked, recovery, refreshFeedback: pendingKeys.refreshFeedback }}
+      actions={{ load: () => void pendingKeys.load(), reveal: full => void pendingKeys.reveal(full), complete: () => void pendingKeys.complete(), ack: () => void pendingKeys.ack(), savedChange: checked => pendingKeys.setSaved(checked), refreshFeedbackChange: pendingKeys.setRefreshFeedback }}
+    />
   </div>
 }

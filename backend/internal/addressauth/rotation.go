@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -60,35 +59,16 @@ func (a *Authority) RotateAll(ctx context.Context, r RotationRequest, fresh func
 }
 
 func (a *Authority) rotate(ctx context.Context, kind string, r RotationRequest, fresh func(context.Context, *sql.Tx) error) (RotationResult, error) {
-	if a == nil || !validKey(r.OperationKey) || !validKey(r.OwnerKey) {
-		return RotationResult{}, ErrInvalid
-	}
-	if kind == "all" {
-		decoded, e := hex.DecodeString(r.ExpectedScopeDigest)
-		if e != nil || len(decoded) != 32 || r.ExpectedScopeDigest != strings.ToLower(r.ExpectedScopeDigest) || r.AddressID != 0 || r.ExpectedGeneration != 0 || fresh == nil {
-			return RotationResult{}, ErrInvalid
-		}
-	} else if r.AddressID < 1 || r.ExpectedGeneration < 1 {
-		return RotationResult{}, ErrInvalid
-	}
-	if kind == "api_key" {
-		decoded, e := hex.DecodeString(r.ExpectedScopeDigest)
-		if e != nil || len(decoded) != 32 {
-			return RotationResult{}, ErrInvalid
-		}
+	if e := a.validateRotation(kind, r, fresh); e != nil {
+		return RotationResult{}, e
 	}
 	requestBytes, _ := json.Marshal(struct {
 		Kind    string
 		Request RotationRequest
 	}{kind, r})
 	requestDigest := sha256.Sum256(requestBytes)
-	if existing, e := a.lookupRotation(ctx, r.OperationKey, requestDigest[:]); e == nil {
-		if existing.State == "committed" {
-			return existing, nil
-		}
-		return existing, ErrOutcomeUnknown
-	} else if !errors.Is(e, sql.ErrNoRows) {
-		return RotationResult{}, e
+	if existing, found, e := a.reconcileRotation(ctx, r.OperationKey, requestDigest[:]); e != nil || found {
+		return existing, e
 	}
 	ids, e := a.rotationSources(ctx, r.AddressID)
 	if e != nil {
@@ -122,13 +102,8 @@ func (a *Authority) rotate(ctx context.Context, kind string, r RotationRequest, 
 	}
 	// Another same-key request may have completed while this caller waited
 	// for source guards/read leases. Reconcile again before testing stale CAS.
-	if existing, e := a.lookupRotation(ctx, r.OperationKey, requestDigest[:]); e == nil {
-		if existing.State == "committed" {
-			return existing, nil
-		}
-		return existing, ErrOutcomeUnknown
-	} else if !errors.Is(e, sql.ErrNoRows) {
-		return RotationResult{}, e
+	if existing, found, e := a.reconcileRotation(ctx, r.OperationKey, requestDigest[:]); e != nil || found {
+		return existing, e
 	}
 	tx, e := a.db.BeginTx(ctx, nil)
 	if e != nil {
@@ -170,27 +145,9 @@ func (a *Authority) rotate(ctx context.Context, kind string, r RotationRequest, 
 			return RotationResult{}, e
 		}
 	}
-	plan := rotationPlan{Version: 1}
-	for _, address := range snapshot.Addresses {
-		if kind == "all" && address.Deleted.Valid {
-			continue
-		}
-		if kind != "api_key" && address.Generation == math.MaxInt64 {
-			return RotationResult{}, ErrConflict
-		}
-		generation := address.Generation
-		if kind != "api_key" {
-			generation++
-		}
-		uidValidity := address.UIDValidity
-		upgrade := kind == "all" && !address.Mailbox
-		if upgrade {
-			uidValidity, e = newUIDValidity(address.UIDValidity)
-			if e != nil {
-				return RotationResult{}, e
-			}
-		}
-		plan.Items = append(plan.Items, RotationItem{SourceID: address.SourceID, AddressID: address.ID, PreviousGeneration: address.Generation, Generation: generation, PreviousUIDValidity: address.UIDValidity, UIDValidity: uidValidity, Upgraded: upgrade})
+	plan, e := buildRotationPlan(kind, snapshot)
+	if e != nil {
+		return RotationResult{}, e
 	}
 	encoded, _ := json.Marshal(plan)
 	scopeBytes, _ := hex.DecodeString(digest)

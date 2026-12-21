@@ -76,13 +76,24 @@ export function useMailComposer(alias: Sender, onClose: () => void) {
     refs,
   }
   const actions = {
-    requestClose: () => submissionActions.requestClose(core),
-    returnToEditor: () => submissionActions.returnToEditor(core),
-    previewMail: () => submissionActions.previewMail(core),
-    sendDraft: (retry = false) => submissionActions.sendDraft(core, retry),
-    checkResult: () => submissionActions.checkResult(core),
-    startRetry: () => submissionActions.startRetry(core),
-    newDraft: () => submissionActions.newDraft(core),
+    requestClose: () => submissionActions.requestClose({ view, onClose, setClosing }),
+    returnToEditor: () => submissionActions.returnToEditor({ restoreEditorFocus, setPreview }),
+    previewMail: () => submissionActions.previewMail({
+      alias, mailout, reading, previewing, mounted, draftRef, previewAbort,
+      setError, setPreview, setPreviewTab, setPreviewing,
+    }),
+    sendDraft: (retry = false) => submissionActions.sendDraft({
+      view, composition, draftRetained, hasPreview: Boolean(preview),
+      mounted, draftRef, readingRef, refs,
+      returnToEditor: () => submissionActions.returnToEditor({ restoreEditorFocus, setPreview }),
+      ui: { setIssue, setError, setPreview, setDraftRetained, setEditingRetry },
+    }, retry),
+    checkResult: () => submissionActions.checkResult({ composition }),
+    startRetry: () => submissionActions.startRetry({ setPreview, setError, setEditingRetry, refs }),
+    newDraft: () => submissionActions.newDraft({
+      composition, setDraft, setIssue, setError, setPreview,
+      setDraftRetained, setEditingRetry, setFormatOptions, refs,
+    }),
     changeDraft: (change: Partial<Draft>) => draftActions.changeDraft(core, change),
     insertAtCursor: (prefix: string, suffix?: string, placeholder?: string) =>
       draftActions.insertAtCursor(core, prefix, suffix, placeholder),
