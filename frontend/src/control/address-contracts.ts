@@ -109,6 +109,19 @@ function countString(value: unknown): string {
   return decodeIdentifier(value)
 }
 
+function decodeCapabilities(value: unknown, enabled: boolean): string[] {
+  const purposes = ['latest_read', 'mail_read', 'mail_consume', 'raw_read', 'imap_login', 'oauth_client', 'oauth_refresh']
+  if (!Array.isArray(value) || value.some((v) => typeof v !== 'string' || !purposes.includes(v)) || new Set(value).size !== value.length) throw new ContractError('address_capabilities')
+  if (!enabled && value.length !== 0) throw new ContractError('address_capabilities')
+  return [...value]
+}
+
+function decodeArchiveNotice(value: unknown): AddressMetadata['archive_notice'] {
+  if (value === null) return null
+  const notice = addressObject(value)
+  return { reason: choice(notice.reason, ['remote_missing', 'historical'] as const), archived_at: decodeInstant(notice.archived_at) }
+}
+
 export function decodeAddress(value: unknown): AddressMetadata {
   const data = addressObject(value)
   const lifecycle = choice(data.lifecycle, ['pending', 'confirmed', 'deletion_pending', 'archived'] as const)
@@ -117,15 +130,8 @@ export function decodeAddress(value: unknown): AddressMetadata {
   const registration_banned = addressBoolean(data.registration_banned), registration_banned_at = nullableInstant(data.registration_banned_at)
   if (registration_banned !== (registration_banned_at !== null)) throw new ContractError('address_registration_ban')
   if (enabled && lifecycle !== 'confirmed') throw new ContractError('address_eligibility')
-  const capabilities = data.capabilities
-  const purposes = ['latest_read', 'mail_read', 'mail_consume', 'raw_read', 'imap_login', 'oauth_client', 'oauth_refresh']
-  if (!Array.isArray(capabilities) || capabilities.some((v) => typeof v !== 'string' || !purposes.includes(v)) || new Set(capabilities).size !== capabilities.length) throw new ContractError('address_capabilities')
-  if (!enabled && capabilities.length !== 0) throw new ContractError('address_capabilities')
-  let archive_notice: AddressMetadata['archive_notice'] = null
-  if (data.archive_notice !== null) {
-    const notice = addressObject(data.archive_notice)
-    archive_notice = { reason: choice(notice.reason, ['remote_missing', 'historical'] as const), archived_at: decodeInstant(notice.archived_at) }
-  }
+  const capabilities = decodeCapabilities(data.capabilities, enabled)
+  const archive_notice = decodeArchiveNotice(data.archive_notice)
   if ((lifecycle === 'archived') !== (archive_notice !== null)) throw new ContractError('address_archive')
   const uid_validity = decodeIdentifier(data.uid_validity)
   const uid_next = decodeIdentifier(data.uid_next)
@@ -138,7 +144,7 @@ export function decodeAddress(value: unknown): AddressMetadata {
     label: addressText(data.label), group_id: addressNullableID(data.group_id), lifecycle, enabled, credential_profile,
     registration_banned, registration_banned_at, latest_received_at: nullableInstant(data.latest_received_at),
     revision: decodeIdentifier(data.revision), auth_generation: decodeIdentifier(data.auth_generation), uid_validity, uid_next,
-    has_mail: addressBoolean(data.has_mail), capabilities: [...capabilities], archive_notice,
+    has_mail: addressBoolean(data.has_mail), capabilities, archive_notice,
     last_sync_state: addressText(data.last_sync_state), last_sync_error: addressText(data.last_sync_error),
     last_synced_at: nullableInstant(data.last_synced_at), last_accessed_at: nullableInstant(data.last_accessed_at),
     created_at: decodeInstant(data.created_at), updated_at: decodeInstant(data.updated_at),

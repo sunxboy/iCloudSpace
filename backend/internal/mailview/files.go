@@ -83,10 +83,19 @@ func (s *Service) entry(ctx context.Context, id addressauth.Identity, uid uint32
 	m, e := s.scanMessage(s.db.QueryRowContext(ctx, `SELECT `+metadataColumns+entryFrom+`WHERE e.source_id=$1 AND e.address_id=$2 AND e.local_uid=$5 AND m.source_generation=$6`, id.SourceID, id.AddressID, s.options.Limits.BodyBytes, descriptorBudget, uid, id.SourceGeneration), false)
 	return m.Metadata, e
 }
-func (s *Service) openObject(ctx context.Context, id addressauth.Identity, message int64, uid uint32, ref *SnapshotRef) (*Raw, error) {
-	var object, storageRef, owner, receipt, staging, state sql.NullString
-	var version, size, generation sql.NullInt64
-	var digest []byte
+
+// objectRow is one scanned content-object/publication join row. Every field
+// is nullable: absence is meaningful and classified by availableReceipt.
+type objectRow struct {
+	object, storageRef, owner, receipt, staging, state sql.NullString
+	version, size, generation                          sql.NullInt64
+	digest                                             []byte
+}
+
+// openObjectQuery pins the message to either its live mailbox entry (ref nil)
+// or its frozen address snapshot, always within the identity's source
+// generation.
+func openObjectQuery(id addressauth.Identity, message int64, uid uint32, ref *SnapshotRef) (string, []any) {
 	query := `SELECT o.object_key,o.manifest_version,o.byte_size,o.sha256,o.storage_ref,o.state,o.publication_generation,p.owner_key,p.receipt_key,p.staging_ref FROM space.source_messages m JOIN space.mail_sources current_source ON current_source.id=m.source_id AND current_source.source_generation=m.source_generation LEFT JOIN space.content_objects o ON o.source_id=m.source_id AND o.object_key=m.object_key LEFT JOIN space.content_publications p ON p.source_id=o.source_id AND p.object_key=o.object_key AND p.publication_generation=o.publication_generation AND p.state IN ('published','sql_unknown','committed') WHERE m.source_id=$1 AND m.id=$2 AND `
 	args := []any{id.SourceID, message, id.AddressID}
 	if ref == nil {
@@ -98,26 +107,43 @@ func (s *Service) openObject(ctx context.Context, id addressauth.Identity, messa
 	}
 	args = append(args, id.SourceGeneration)
 	query += ` AND m.source_generation=$` + strconv.Itoa(len(args))
-	e := s.db.QueryRowContext(ctx, query, args...).Scan(&object, &version, &size, &digest, &storageRef, &state, &generation, &owner, &receipt, &staging)
+	return query, args
+}
+
+// availableReceipt classifies a joined row: no object is metadata-only, a
+// non-available state is reported verbatim, any missing publication field or
+// malformed digest is corrupt, and an available object beyond the message
+// budget is over_budget. Only a complete, in-budget row yields a receipt.
+func (s *Service) availableReceipt(row objectRow) (blobstore.Receipt, error) {
+	if !row.object.Valid {
+		return blobstore.Receipt{}, unavailable("metadata_only")
+	}
+	if row.state.String != "available" {
+		return blobstore.Receipt{}, unavailable(row.state.String)
+	}
+	if !row.owner.Valid || !row.receipt.Valid || !row.staging.Valid || !row.version.Valid || !row.size.Valid || !row.generation.Valid || len(row.digest) != 32 {
+		return blobstore.Receipt{}, unavailable("corrupt")
+	}
+	if row.size.Int64 > s.options.Limits.MessageBytes {
+		return blobstore.Receipt{}, unavailable("over_budget")
+	}
+	return blobstore.Receipt{Version: int(row.version.Int64), Identity: blobstore.Identity{ObjectKey: row.object.String, Generation: row.generation.Int64, OwnerKey: row.owner.String}, ReceiptKey: row.receipt.String, StagingRef: row.staging.String, StorageRef: row.storageRef.String, ByteSize: row.size.Int64, SHA256: hex.EncodeToString(row.digest)}, nil
+}
+
+func (s *Service) openObject(ctx context.Context, id addressauth.Identity, message int64, uid uint32, ref *SnapshotRef) (*Raw, error) {
+	query, args := openObjectQuery(id, message, uid, ref)
+	var row objectRow
+	e := s.db.QueryRowContext(ctx, query, args...).Scan(&row.object, &row.version, &row.size, &row.digest, &row.storageRef, &row.state, &row.generation, &row.owner, &row.receipt, &row.staging)
 	if errors.Is(e, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if e != nil {
 		return nil, storage(ctx)
 	}
-	if !object.Valid {
-		return nil, unavailable("metadata_only")
+	r, e := s.availableReceipt(row)
+	if e != nil {
+		return nil, e
 	}
-	if state.String != "available" {
-		return nil, unavailable(state.String)
-	}
-	if !owner.Valid || !receipt.Valid || !staging.Valid || !version.Valid || !size.Valid || !generation.Valid || len(digest) != 32 {
-		return nil, unavailable("corrupt")
-	}
-	if size.Int64 > s.options.Limits.MessageBytes {
-		return nil, unavailable("over_budget")
-	}
-	r := blobstore.Receipt{Version: int(version.Int64), Identity: blobstore.Identity{ObjectKey: object.String, Generation: generation.Int64, OwnerKey: owner.String}, ReceiptKey: receipt.String, StagingRef: staging.String, StorageRef: storageRef.String, ByteSize: size.Int64, SHA256: hex.EncodeToString(digest)}
 	file, e := s.blobs.OpenVerified(ctx, r)
 	if e != nil {
 		if ctx.Err() != nil {

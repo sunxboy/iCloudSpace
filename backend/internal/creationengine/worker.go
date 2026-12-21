@@ -31,19 +31,7 @@ func (e *Engine) Run(ctx context.Context) error {
 	var workers sync.WaitGroup
 	for i := 0; i < e.options.Workers; i++ {
 		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			for id := range jobs {
-				_, err := e.Step(ctx, id)
-				if err != nil && !errors.Is(err, ErrNotDue) && !errors.Is(err, ErrUnresolved) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-					e.options.Logger.Warn("Automatic creation attempt did not finish", "component", "creation", "source_id", id, "phase", "creation_worker", "outcome", "failed", "error_code", "creation_worker_failed")
-				}
-				e.mu.Lock()
-				delete(e.active, id)
-				e.mu.Unlock()
-				e.notify()
-			}
-		}()
+		go e.runWorker(ctx, jobs, &workers)
 	}
 	defer func() { close(jobs); workers.Wait() }()
 	ticker := time.NewTicker(e.options.PollInterval)
@@ -58,6 +46,24 @@ func (e *Engine) Run(ctx context.Context) error {
 		case <-ticker.C:
 		case <-e.wake:
 		}
+	}
+}
+
+// runWorker is one fixed worker slot: it steps each dispatched source,
+// releases its active claim, and wakes discovery so freed capacity is
+// rediscovered immediately. Expected non-completions (not due, unresolved,
+// shutdown) are not logged as failures.
+func (e *Engine) runWorker(ctx context.Context, jobs <-chan int64, workers *sync.WaitGroup) {
+	defer workers.Done()
+	for id := range jobs {
+		_, err := e.Step(ctx, id)
+		if err != nil && !errors.Is(err, ErrNotDue) && !errors.Is(err, ErrUnresolved) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			e.options.Logger.Warn("Automatic creation attempt did not finish", "component", "creation", "source_id", id, "phase", "creation_worker", "outcome", "failed", "error_code", "creation_worker_failed")
+		}
+		e.mu.Lock()
+		delete(e.active, id)
+		e.mu.Unlock()
+		e.notify()
 	}
 }
 func (e *Engine) dispatch(ctx context.Context, jobs chan<- int64) error {

@@ -12,15 +12,11 @@ import (
 // Only metadata is streamed; the caller owns a credential RevealScope and must
 // keep it through the complete sensitive response. Order is ascending ID.
 func (s *Service) ExportSelection(ctx context.Context, ids []int64, emit func(Metadata) error) error {
-	if s == nil || len(ids) < 1 || len(ids) > MaximumLimit || emit == nil {
+	if s == nil {
 		return &FieldError{"selection"}
 	}
-	seen := make(map[int64]bool, len(ids))
-	for _, id := range ids {
-		if id < 1 || seen[id] {
-			return &FieldError{"selection"}
-		}
-		seen[id] = true
+	if err := validateExportRequest(ids, emit); err != nil {
+		return err
 	}
 	doc, e := json.Marshal(ids)
 	if e != nil {
@@ -63,4 +59,20 @@ func (s *Service) ExportSelection(ctx context.Context, ids []int64, emit func(Me
 	}
 	rows.Close()
 	return tx.Commit()
+}
+
+// validateExportRequest checks the explicit ID set and emit callback before
+// the read transaction opens: a bounded, nonempty set of unique positive IDs.
+func validateExportRequest(ids []int64, emit func(Metadata) error) error {
+	if len(ids) < 1 || len(ids) > MaximumLimit || emit == nil {
+		return &FieldError{"selection"}
+	}
+	seen := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		if id < 1 || seen[id] {
+			return &FieldError{"selection"}
+		}
+		seen[id] = true
+	}
+	return nil
 }

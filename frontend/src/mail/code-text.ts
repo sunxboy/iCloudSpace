@@ -1,14 +1,9 @@
 import { InvalidResponseError, TransportError } from '../transport/index.ts'
 import type { RequestContext } from '../transport/index.ts'
 
-/** Six bytes, or an explicit empty result. Never decode an error page as OTP. */
-export async function readCodeText(response: Response, context: RequestContext, signal?: AbortSignal): Promise<string | null> {
-  if (response.status === 204) return null
-  if (response.status !== 200 || response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'text/plain' || !response.body) {
-    try { await response.body?.cancel() } catch { /* One response only. */ }
-    throw new InvalidResponseError('invalid_code_text', context)
-  }
-  const reader = response.body.getReader(), bytes = new Uint8Array(6); let size = 0
+/** Read at most six bytes and require every one to be an ASCII digit. */
+async function readSixDigits(body: ReadableStream<Uint8Array>, context: RequestContext, signal?: AbortSignal): Promise<string> {
+  const reader = body.getReader(), bytes = new Uint8Array(6); let size = 0
   try {
     for (;;) {
       const chunk = await reader.read()
@@ -23,4 +18,14 @@ export async function readCodeText(response: Response, context: RequestContext, 
     if (error instanceof InvalidResponseError) throw error
     throw new TransportError(signal?.aborted ? 'aborted' : 'body_read', context)
   } finally { reader.releaseLock() }
+}
+
+/** Six bytes, or an explicit empty result. Never decode an error page as OTP. */
+export async function readCodeText(response: Response, context: RequestContext, signal?: AbortSignal): Promise<string | null> {
+  if (response.status === 204) return null
+  if (response.status !== 200 || response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'text/plain' || !response.body) {
+    try { await response.body?.cancel() } catch { /* One response only. */ }
+    throw new InvalidResponseError('invalid_code_text', context)
+  }
+  return readSixDigits(response.body, context, signal)
 }

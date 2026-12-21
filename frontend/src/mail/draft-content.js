@@ -1,10 +1,23 @@
 // Mail draft validation and composition. Protocol and storage adapters are separate.
+function hasValidSubject(subject) {
+  if (!subject?.trim()) return false;
+  return !/[\r\n\x00-\x1f\x7f]/.test(subject)
+    && new TextEncoder().encode(subject.trim()).length <= 998;
+}
+
+function hasValidBody(draft) {
+  const text = String(draft.text || "");
+  return Boolean(draft.text?.trim() || draft.attachments?.length)
+    && !text.includes("\0")
+    && new TextEncoder().encode(text).length <= 100 * 1024;
+}
+
 export function validateMailDraft(draft) {
   const to = String(draft.to || "").trim();
   if (!/^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/.test(to)) return "请填写一个有效的收件邮箱地址。";
-  if (!draft.subject?.trim() || /[\r\n\x00-\x1f\x7f]/.test(draft.subject) || new TextEncoder().encode(draft.subject.trim()).length > 998) return "请填写有效主题，且不要包含换行。";
+  if (!hasValidSubject(draft.subject)) return "请填写有效主题，且不要包含换行。";
   if (!["", "text", "markdown", "html"].includes(draft.body_format || "")) return "请选择有效的正文格式。";
-  if ((!draft.text?.trim() && !draft.attachments?.length) || String(draft.text || "").includes("\0") || new TextEncoder().encode(draft.text || "").length > 100 * 1024) return "请填写正文或添加附件；正文最多 100 KiB。";
+  if (!hasValidBody(draft)) return "请填写正文或添加附件；正文最多 100 KiB。";
   const attachmentsError = validateMailAttachments(draft.attachments || []);
   if (attachmentsError) return attachmentsError;
   return "";

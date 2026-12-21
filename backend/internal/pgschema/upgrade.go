@@ -17,17 +17,11 @@ func UpgradeOneToTwo(ctx context.Context, db *sql.DB, verify func(context.Contex
 	if db == nil || verify == nil {
 		return false, errors.New("pgschema: upgrade requires a pool and installation verification")
 	}
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	tx, err := beginUpgradeTx(ctx, db)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, "SET LOCAL search_path TO pg_catalog"); err != nil {
-		return false, err
-	}
-	if _, err = tx.ExecContext(ctx, "SELECT pg_catalog.pg_advisory_xact_lock($1)", initializationLock); err != nil {
-		return false, err
-	}
 	inspection, err := inspectTransaction(ctx, tx)
 	if err != nil {
 		return false, err
@@ -41,17 +35,8 @@ func UpgradeOneToTwo(ctx context.Context, db *sql.DB, verify func(context.Contex
 	if inspection.State == Ready {
 		return false, nil
 	}
-	for _, migration := range Migrations()[inspection.Version:] {
-		if _, err = tx.ExecContext(ctx, migration.SQL); err != nil {
-			return false, fmt.Errorf("apply canonical migration %d: %w", migration.Version, err)
-		}
-		catalog, err := catalogChecksum(ctx, tx)
-		if err != nil {
-			return false, err
-		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO space.schema_migrations(version,name,checksum,catalog_checksum) VALUES ($1,$2,$3,$4)`, migration.Version, migration.Name, migration.SHA256, catalog); err != nil {
-			return false, err
-		}
+	if err = applyPendingMigrations(ctx, tx, inspection.Version); err != nil {
+		return false, err
 	}
 	inspection, err = inspectTransaction(ctx, tx)
 	if err != nil {
@@ -64,4 +49,42 @@ func UpgradeOneToTwo(ctx context.Context, db *sql.DB, verify func(context.Contex
 		return false, ErrCommitUnknown
 	}
 	return true, nil
+}
+
+// applyPendingMigrations applies each immutable migration after fromVersion
+// in order, recording its ledger row with the catalog checksum observed
+// immediately after that migration, all inside the caller's transaction.
+func applyPendingMigrations(ctx context.Context, tx *sql.Tx, fromVersion int) error {
+	for _, migration := range Migrations()[fromVersion:] {
+		if _, err := tx.ExecContext(ctx, migration.SQL); err != nil {
+			return fmt.Errorf("apply canonical migration %d: %w", migration.Version, err)
+		}
+		catalog, err := catalogChecksum(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO space.schema_migrations(version,name,checksum,catalog_checksum) VALUES ($1,$2,$3,$4)`, migration.Version, migration.Name, migration.SHA256, catalog); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// beginUpgradeTx opens the upgrade transaction pinned to pg_catalog and
+// holding the initialization advisory lock for its whole lifetime. On any
+// setup failure the transaction is rolled back before returning.
+func beginUpgradeTx(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	if _, err = tx.ExecContext(ctx, "SET LOCAL search_path TO pg_catalog"); err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	if _, err = tx.ExecContext(ctx, "SELECT pg_catalog.pg_advisory_xact_lock($1)", initializationLock); err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
 }

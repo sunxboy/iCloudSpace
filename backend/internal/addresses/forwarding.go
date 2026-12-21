@@ -73,11 +73,7 @@ func (s *Service) creationPreflight(ctx context.Context, op *Operation, src sour
 	if d.SelectedForward != "" || len(d.Entries) != 0 {
 		return ErrDirectory
 	}
-	available := false
-	for _, candidate := range d.ForwardAddresses {
-		n, e := NormalizeAddress(candidate)
-		available = available || e == nil && n == expected
-	}
+	available := forwardingChoiceAvailable(d, expected)
 	initializer, ok := p.(ForwardingInitializer)
 	if !available || !ok {
 		return ErrDirectory
@@ -148,4 +144,17 @@ func (s *Service) queryForwarding(ctx context.Context, op Operation, r operation
 	// request is required; a query cannot turn into an external write.
 	err = s.stage(ctx, &op, "reserved", "failed", nil, forwardingInitialized)
 	return op, err
+}
+
+// forwardingChoiceAvailable reports whether the complete directory offers
+// the expected destination among its forward choices. Choices arrive
+// unnormalized, so each is normalized before comparison; a malformed choice
+// is simply not the expected destination.
+func forwardingChoiceAvailable(d Directory, expected string) bool {
+	for _, candidate := range d.ForwardAddresses {
+		if n, e := NormalizeAddress(candidate); e == nil && n == expected {
+			return true
+		}
+	}
+	return false
 }

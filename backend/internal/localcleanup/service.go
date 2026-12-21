@@ -38,6 +38,13 @@ func New(ctx context.Context, db *sql.DB, installation string, files *blobstore.
 	if db.QueryRowContext(ctx, `SELECT installation_id FROM space.installation WHERE singleton`).Scan(&actual) != nil || actual != installation {
 		return nil, ErrInvalid
 	}
+	return &Service{db: db, installation: installation, files: files, guards: guards, options: options.withDefaults(), commit: (*sql.Tx).Commit}, nil
+}
+
+// withDefaults fills the zero-value options with their operating defaults:
+// a bounded batch, a one-minute worker interval and the wall clock. Explicit
+// values (already range-checked by New) are preserved.
+func (options Options) withDefaults() Options {
 	if options.BatchSize == 0 {
 		options.BatchSize = 32
 	}
@@ -47,7 +54,7 @@ func New(ctx context.Context, db *sql.DB, installation string, files *blobstore.
 	if options.Clock == nil {
 		options.Clock = func() int64 { return time.Now().UnixNano() }
 	}
-	return &Service{db: db, installation: installation, files: files, guards: guards, options: options, commit: (*sql.Tx).Commit}, nil
+	return options
 }
 func text(value string, maximum int) bool {
 	return value != "" && len(value) <= maximum && !strings.ContainsAny(value, "\r\n\x00")

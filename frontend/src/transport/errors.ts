@@ -164,25 +164,39 @@ const unknownMessages: Readonly<Record<string, string>> = {
   LOCAL_CLEANUP_COMMIT_UNKNOWN: '清理结果尚未确认，请查询原操作，不要重复清理。',
 }
 
-/** Uses controlled codes only; server text, URLs and private values are never reflected. */
-export function controlErrorMessage(error: ControlError): string {
-  if (Object.hasOwn(unknownMessages, error.code)) return unknownMessages[error.code]
-  const known = Object.hasOwn(controlMessages, error.code) ? controlMessages[error.code] : undefined
-  if (error.outcome === 'unknown') return `${known ? known + ' ' : ''}本次操作结果尚未确认，请查询原请求，不要重复提交。`
-  if (known) return known
+const httpStatusMessages: Readonly<Record<number, string>> = {
+  401: '管理会话已失效，请重新登录。',
+  403: '此操作未通过安全校验，请刷新当前会话并核对权限。',
+  404: '请求的对象已不可用，请刷新当前列表。',
+  409: '当前数据已变化，请重新读取并核对原操作。',
+  413: '请求内容超过限制，请减小内容。',
+  429: '操作过于频繁，请稍候再处理。',
+}
+
+function httpStatusMessage(status: number): string | undefined {
+  return httpStatusMessages[status]
+    ?? (status >= 500 ? '服务暂不可用，请核对当前状态；未确认的操作请查询原请求。' : undefined)
+}
+
+/** Fallback when the controlled code has no specific message. */
+function categoryFallbackMessage(error: ControlError): string {
   if (error.category === 'request') return '请求尚未发出，请核对输入和当前页面。'
   if (error.category === 'transport') return error.code === 'aborted'
     ? '请求已取消，请先核对当前结果。'
     : '连接中断，请检查网络并核对操作结果。'
   if (error.category === 'invalid_response') return '无法核实返回结果。请先核对当前状态，修改操作不要重复提交。'
   if (error instanceof HttpError) {
-    if (error.status === 401) return '管理会话已失效，请重新登录。'
-    if (error.status === 403) return '此操作未通过安全校验，请刷新当前会话并核对权限。'
-    if (error.status === 404) return '请求的对象已不可用，请刷新当前列表。'
-    if (error.status === 409) return '当前数据已变化，请重新读取并核对原操作。'
-    if (error.status === 413) return '请求内容超过限制，请减小内容。'
-    if (error.status === 429) return '操作过于频繁，请稍候再处理。'
-    if (error.status >= 500) return '服务暂不可用，请核对当前状态；未确认的操作请查询原请求。'
+    const byStatus = httpStatusMessage(error.status)
+    if (byStatus) return byStatus
   }
   return '请求未能完成，请核对输入和当前状态。'
+}
+
+/** Uses controlled codes only; server text, URLs and private values are never reflected. */
+export function controlErrorMessage(error: ControlError): string {
+  if (Object.hasOwn(unknownMessages, error.code)) return unknownMessages[error.code]
+  const known = Object.hasOwn(controlMessages, error.code) ? controlMessages[error.code] : undefined
+  if (error.outcome === 'unknown') return `${known ? known + ' ' : ''}本次操作结果尚未确认，请查询原请求，不要重复提交。`
+  if (known) return known
+  return categoryFallbackMessage(error)
 }

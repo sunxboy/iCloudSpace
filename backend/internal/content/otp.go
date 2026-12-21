@@ -44,35 +44,55 @@ func FindCodes(subject, text, html string, maxCandidates int, htmlBytes int64) (
 		kind  CodeSource
 		value string
 	}{{CodeSubject, subject}, {CodeText, text}, {CodeHTML, visible}} {
-		runes := []rune(source.value)
-		for start := 0; start < len(runes); {
-			if runes[start] < '0' || runes[start] > '9' {
-				start++
-				continue
-			}
-			end := start + 1
-			for end < len(runes) && runes[end] >= '0' && runes[end] <= '9' {
-				end++
-			}
-			length := end - start
-			if length >= 4 && length <= 8 && (start == 0 || !wordNumberNeighbor(runes[start-1])) && (end == len(runes) || !wordNumberNeighbor(runes[end])) {
-				left, right := max(0, start-80), min(len(runes), end+80)
-				candidate := CodeCandidate{Code: string(runes[start:end]), Source: source.kind, Start: start, End: end,
-					Context: string(runes[left:right])}
-				candidate.Score = codeScore(candidate, start-left)
-				if best.Len() < maxCandidates {
-					heap.Push(best, candidate)
-				} else if betterCode(candidate, (*best)[0]) {
-					(*best)[0] = candidate
-					heap.Fix(best, 0)
-				}
-			}
-			start = end
-		}
+		scanSourceCodes(best, source.kind, source.value, maxCandidates)
 	}
 	out := []CodeCandidate(*best)
 	sort.Slice(out, func(i, j int) bool { return betterCode(out[i], out[j]) })
 	return out, nil
+}
+
+// scanSourceCodes walks one decoded source rune by rune, retaining every
+// eligible whole digit run as a scored candidate.
+func scanSourceCodes(best *codeHeap, kind CodeSource, value string, maxCandidates int) {
+	runes := []rune(value)
+	for start := 0; start < len(runes); {
+		if runes[start] < '0' || runes[start] > '9' {
+			start++
+			continue
+		}
+		end := start + 1
+		for end < len(runes) && runes[end] >= '0' && runes[end] <= '9' {
+			end++
+		}
+		if eligibleCodeRun(runes, start, end) {
+			left, right := max(0, start-80), min(len(runes), end+80)
+			candidate := CodeCandidate{Code: string(runes[start:end]), Source: kind, Start: start, End: end,
+				Context: string(runes[left:right])}
+			candidate.Score = codeScore(candidate, start-left)
+			retainCandidate(best, candidate, maxCandidates)
+		}
+		start = end
+	}
+}
+
+// eligibleCodeRun reports whether the digit run runes[start:end] is a
+// whole code: 4..8 digits, not glued to a word/number neighbour.
+func eligibleCodeRun(runes []rune, start, end int) bool {
+	length := end - start
+	return length >= 4 && length <= 8 &&
+		(start == 0 || !wordNumberNeighbor(runes[start-1])) &&
+		(end == len(runes) || !wordNumberNeighbor(runes[end]))
+}
+
+// retainCandidate keeps at most maxCandidates candidates, evicting the
+// weakest retained candidate when a stronger one arrives.
+func retainCandidate(best *codeHeap, candidate CodeCandidate, maxCandidates int) {
+	if best.Len() < maxCandidates {
+		heap.Push(best, candidate)
+	} else if betterCode(candidate, (*best)[0]) {
+		(*best)[0] = candidate
+		heap.Fix(best, 0)
+	}
 }
 
 // SelectCode restricts to the requested length (normally 6 for public OTP

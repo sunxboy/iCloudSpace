@@ -6,6 +6,36 @@ import type { ClientStateStorage } from './client-state-handoff.ts'
 export interface CleanupStorage { getItem(key: string): string | null; setItem(key: string, value: string): void }
 export interface CleanupRecoverySnapshot { records: LocalCleanupRecovery[]; error: Error | null }
 
+/** Merge one stored list into records: identical records already retained
+ * (e.g. present under both bases) dedupe, but a repeated operation key
+ * within a single stored list is corruption and throws. */
+function retainCleanupRecords(records: LocalCleanupRecovery[], raw: string): void {
+  const rows: unknown = JSON.parse(raw)
+  if (!Array.isArray(rows)) throw new Error('本地清理恢复记录格式错误；请保留记录并检查存储。')
+  const seen = new Set<string>()
+  for (const row of rows) {
+    const value = parseCleanupRecovery(JSON.stringify(row)), exact = serializeCleanupRecovery(value)
+    if (seen.has(value.operation_key)) throw new Error('本地清理恢复记录存在重复标识。')
+    seen.add(value.operation_key)
+    if (!records.some(prior => serializeCleanupRecovery(prior) === exact)) records.push(value)
+  }
+}
+
+/** Read and retain one stored entry; returns the failure instead of
+ * throwing so the other base's records remain inspectable. */
+function readStoredCleanup(
+  storage: CleanupStorage, key: string,
+  records: LocalCleanupRecovery[], raws: Map<string, string>,
+): Error | null {
+  try {
+    const raw = storage.getItem(key)
+    if (raw !== null) { raws.set(key, raw); retainCleanupRecords(records, raw) }
+    return null
+  } catch (e) {
+    return e instanceof Error ? e : new Error('无法读取本地清理原引用。')
+  }
+}
+
 /** Only original request identifiers are durable. Saving must succeed before
  * sending: a lost response must remain queryable after navigation or reload. */
 export class CleanupRecoveryLedger {
@@ -23,24 +53,21 @@ export class CleanupRecoveryLedger {
     return state.records
   }
   inspect(): CleanupRecoverySnapshot {
-    const records:LocalCleanupRecovery[]=[],raws=new Map<string,string>()
-    let error:Error|null=null
-    const retain=(raw:string)=>{
-      const rows:unknown=JSON.parse(raw)
-      if(!Array.isArray(rows))throw new Error('本地清理恢复记录格式错误；请保留记录并检查存储。')
-      const seen=new Set<string>()
-      for(const row of rows){
-        const value=parseCleanupRecovery(JSON.stringify(row)),exact=serializeCleanupRecovery(value)
-        if(seen.has(value.operation_key))throw new Error('本地清理恢复记录存在重复标识。')
-        seen.add(value.operation_key)
-        if(!records.some(prior=>serializeCleanupRecovery(prior)===exact))records.push(value)
-      }
-    }
+    const records: LocalCleanupRecovery[] = [], raws = new Map<string, string>()
+    let error: Error | null = null
     const previous = previousControlBase(this.basePath)
-    const old=previous?'icloudspace:local-cleanup:v1:'+previous:undefined
-    for(const key of [this.key,...(old?[old]:[])])try{const raw=this.storage.getItem(key);if(raw!==null){raws.set(key,raw);retain(raw)}}catch(e){error??=e instanceof Error?e:new Error('无法读取本地清理原引用。')}
-    if(old && raws.has(old) && !error)try{handoffEntryReference(this.storage as ClientStateStorage,old,this.key,raw=>{retain(raw);return raw},mergeReferenceLists)}catch(e){error??=e instanceof Error?e:new Error('无法交接本地清理原引用。')}
-    return {records,error}
+    const old = previous ? 'icloudspace:local-cleanup:v1:' + previous : undefined
+    for (const key of [this.key, ...(old ? [old] : [])]) {
+      const failure = readStoredCleanup(this.storage, key, records, raws)
+      error ??= failure
+    }
+    if (old && raws.has(old) && !error) {
+      try {
+        handoffEntryReference(this.storage as ClientStateStorage, old, this.key,
+          raw => { retainCleanupRecords(records, raw); return raw }, mergeReferenceLists)
+      } catch (e) { error ??= e instanceof Error ? e : new Error('无法交接本地清理原引用。') }
+    }
+    return { records, error }
   }
   remember(recovery: LocalCleanupRecovery): void {
     recovery = parseCleanupRecovery(serializeCleanupRecovery(recovery))

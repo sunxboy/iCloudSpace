@@ -132,12 +132,37 @@ func (s *Service) contextRouteMatches(row contextRow, scope Scope, recipient str
 	}
 	// Fingerprints retain their original immutable input. Metadata revisions
 	// may advance, but an alias cannot skip the original route identity fence.
-	fingerprint := routeFingerprint(Scope{Source: doc.Source, Address: doc.Address}, row.Recipient)
-	if row.FingerprintScheme != routeScheme || len(row.Fingerprint) != len(fingerprint) || subtle.ConstantTimeCompare(row.Fingerprint, fingerprint[:]) != 1 {
+	if !validRouteFingerprint(row, doc) {
 		return false, ErrConflict
 	}
-	if doc.Source.ID != scope.Source.ID || doc.Source.Generation != scope.Source.Generation || doc.Source.CredentialGeneration != scope.Source.CredentialGeneration || doc.Source.PrincipalRevision != scope.Source.PrincipalRevision || doc.Source.Kind != scope.Source.Kind || !sameAddress(doc.Source.PrimaryAddress, scope.Source.PrimaryAddress) || doc.Address.ID != scope.Address.ID || !sameAddress(doc.Address.Email, scope.Address.Email) || doc.Address.ProviderID != scope.Address.ProviderID || doc.Address.ProviderOwner != scope.Address.ProviderOwner {
+	if !sameRouteIdentity(doc, scope) {
 		return false, nil
 	}
 	return matches, nil
+}
+
+// validRouteFingerprint verifies the retained fingerprint against the
+// sealed document's original route input, in constant time.
+func validRouteFingerprint(row contextRow, doc contextDocument) bool {
+	fingerprint := routeFingerprint(Scope{Source: doc.Source, Address: doc.Address}, row.Recipient)
+	return row.FingerprintScheme == routeScheme &&
+		len(row.Fingerprint) == len(fingerprint) &&
+		subtle.ConstantTimeCompare(row.Fingerprint, fingerprint[:]) == 1
+}
+
+// sameRouteIdentity is the route identity fence: source/address
+// generations, credential generation, principal revision, kind and
+// provider ownership must be unchanged. Metadata revisions
+// (Source.Revision, Address.Revision) may advance.
+func sameRouteIdentity(doc contextDocument, scope Scope) bool {
+	return doc.Source.ID == scope.Source.ID &&
+		doc.Source.Generation == scope.Source.Generation &&
+		doc.Source.CredentialGeneration == scope.Source.CredentialGeneration &&
+		doc.Source.PrincipalRevision == scope.Source.PrincipalRevision &&
+		doc.Source.Kind == scope.Source.Kind &&
+		sameAddress(doc.Source.PrimaryAddress, scope.Source.PrimaryAddress) &&
+		doc.Address.ID == scope.Address.ID &&
+		sameAddress(doc.Address.Email, scope.Address.Email) &&
+		doc.Address.ProviderID == scope.Address.ProviderID &&
+		doc.Address.ProviderOwner == scope.Address.ProviderOwner
 }
