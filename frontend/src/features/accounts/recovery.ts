@@ -6,6 +6,9 @@ import { ReceiptError } from '../../lib/feedback.ts'
 import { diagnosticMessage } from '../../lib/diagnostic-message.ts'
 import { readPendingBundle } from './model.ts'
 
+/** In-page unresolved-operation pointer shown on the detail page. */
+export type Recovery = { kind: 'metadata' | 'auto' | 'sync' } | { kind: 'attempt'; id: string }
+
 export function sameAccountRecovery(left: AccountRecovery | null, right: AccountRecovery): boolean {
   return left !== null && JSON.stringify(left) === JSON.stringify(right)
 }

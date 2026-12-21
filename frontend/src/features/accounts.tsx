@@ -11,28 +11,28 @@ import { useControl, useControlSession } from '../lib/control'
 import { AccountRecoveryStore } from '../control/account-recovery'
 import type { AccountRecovery, AccountRecoveryInput, AccountRecoverySnapshot } from '../control/account-recovery'
 import { ClientStateError, safeBrowserStorage } from '../control/client-state-handoff'
-import { AccountRecoveryActions, accountRecoveryCopyValue, accountRecoveryLabel, appleReceiptError, providerLabels, appleVerificationAction, nextAppleLoginAction, providerRecoveryDisposition, recoveriesNeedingAttention, retainReadableAccountRecoveries, sameAccountRecovery } from './accounts/recovery'
+import { AccountRecoveryActions, accountRecoveryLabel, appleReceiptError, recoveriesNeedingAttention, retainReadableAccountRecoveries, sameAccountRecovery, type Recovery } from './accounts/recovery'
 import { LocalCleanupDialog } from './local-cleanup'
 import { useResource } from '../lib/hooks'
 import { Alert, Button, Checkbox, CopyButton, Empty, Field, Input, Loading, Modal, PageHeader, Pagination, Panel, Select, Switch, useErrorFeedback, useToast } from '../components/ui'
 import { AliasList } from './aliases'
 import { AliasArchiveSyncNotice } from './alias-archive-notice'
 import type { AccountCreate, AccountPatch } from '../control/contracts'
-import type { ProviderAction, ProviderAuthResult } from '../control/provider-session-contracts'
-import { buildProviderActionInput } from './account-provider-input'
 import { ImapPanel, SyncState } from './accounts/imap-panel'
 import { ApplePanel } from './accounts/apple-panel'
-import { AppleAuthModal, type AppleAuthForm, type AppleResumeIntent } from './accounts/apple-auth-modal'
+import { AppleAuthModal, type AppleResumeIntent } from './accounts/apple-auth-modal'
+import { useAppleAuth } from './accounts/use-apple-auth'
 import { PendingKeysModal } from './accounts/pending-keys-modal'
+import { usePendingKeys } from './accounts/use-pending-keys'
+import { DetailBanners } from './accounts/detail-banners'
 import type { HMEReconciliation } from '../control/hme-contracts'
 import { ReceiptError } from '../lib/feedback'
 import { hmeResultHint } from '../control/hme-presentation'
 import { ControlError } from '../transport'
 import { accountSubmission, imapSourceChanged, validateAccountForm, accountView, allAccountMetadata, initialAccountForm, formFromAccount, accountDetail, accountIdentity,
-  receiveLabel, formatTime, formatIMAPEndpoint, isForwardedICloudIMAP, unknownMutation, newOperationKey, emailPattern, pendingKeyExports, accountErrorHint, accountListProgress,
-  type AccountForm, type AccountView, type AccountDetail, type PendingKeyView } from './accounts/model'
+  receiveLabel, formatTime, formatIMAPEndpoint, isForwardedICloudIMAP, unknownMutation, newOperationKey, emailPattern, accountErrorHint, accountListProgress,
+  type AccountForm, type AccountView, type AccountDetail } from './accounts/model'
 
-const appleInvalid = (error: unknown) => error instanceof ControlError && ['PROVIDER_LOGIN_REQUIRED', 'HME_LOGIN_REQUIRED'].includes(error.code)
 function changed(accountId: string) { window.dispatchEvent(new CustomEvent('icloudspace:aliases-changed', { detail: { accountId } })) }
 
 
@@ -142,7 +142,6 @@ export function AccountFormPage() {
 
 type Intent = AppleResumeIntent
 type Confirm = 'delete' | 'enable' | 'disable' | 'disconnect' | null
-export type Recovery = { kind: 'metadata' | 'auto' | 'sync' } | {kind:'attempt';id:string}
 
 
 export function AccountDetailPage() {
@@ -170,23 +169,10 @@ export function AccountDetailPage() {
   const [aliasDraft, setAliasDraft] = useState({ address: '', label: '' })
   const [appleCreate, setAppleCreate] = useState(false)
   const [count, setCount] = useState('5')
-  const [appleOpen, setAppleOpen] = useState(false)
-  const [appleStep, setAppleStep] = useState<'login' | 'verification'>('login')
-  const [appleForm, setAppleForm] = useState<AppleAuthForm>({ appleId: '', password: '', region: 'global', code: '', challengeId: '', flow: '' })
-  const [appleError, setAppleError] = useState<unknown>(null)
-  const [appleResult, setAppleResult] = useState<ProviderAuthResult | null>(null)
   const [inFlightRecord, setInFlightRecord] = useState<AccountRecovery | null>(null)
   const knownProviderRef = useRef<AccountRecovery | null>(null)
   const [savedRecovery, setSavedRecovery] = useState<{ scope: string; snapshot: AccountRecoverySnapshot }>({ scope: '', snapshot: { records: [], blocked: true, error: null, preserved: [] } })
-  const [phone, setPhone] = useState('')
-  const [factor, setFactor] = useState<'device'|'sms'>('device')
-  const [keysOpen, setKeysOpen] = useState(false)
-  const [keys, setKeys] = useState<PendingKeyView[] | null>(null)
-  const [keysMore,setKeysMore]=useState(false)
-  const [keysSaved, setKeysSaved] = useState(false)
-  const [keysError, setKeysError] = useState<unknown>(null)
   const [sourceSecret, setSourceSecret] = useState<string | null>(null)
-  const [keysRefreshFeedback, setKeysRefreshFeedback] = useState(false)
   const lock = useRef(false)
   const intent = useRef<Intent>(null)
   const generation = useRef(0)
@@ -200,6 +186,23 @@ export function AccountDetailPage() {
   const recoverySnapshot = savedRecovery.scope === sourceScope ? savedRecovery.snapshot : { records: [], blocked: true, error: null, preserved: [] }
   const visibleRecoveries = recoveriesNeedingAttention(recoverySnapshot.records, inFlightRecord, knownProviderRef.current)
   const applePending = visibleRecoveries.filter(record => record.kind === 'provider').at(-1)
+  const blocked = Boolean(busy) || recovery !== null || recoverySnapshot.blocked || visibleRecoveries.length > 0
+  const appleAuth = useAppleAuth({
+    accountId: id, providerSessions: control.providerSessions,
+    appleSession: apple, accountEmail: account?.email, busy, blocked,
+    applePending, inFlightRecord, knownProviderRef, intentRef: intent,
+    run, prepareSaved, settleSaved, alive, refreshSavedRecovery,
+    querySaved: original => querySaved(original),
+    resume: next => resumeAfterConfirmedAuth(next),
+    onRefresh: () => resource.refresh(), toast,
+    setActionError, setRecovery, setSummary, recoveryStore,
+    queryProviderRecord: async record => {
+      if (!recoveryActions) throw new ClientStateError('account_session_unconfirmed')
+      const result = await recoveryActions.query(control, record, secretReads.current.signal)
+      if (result.kind !== 'provider') throw new Error('还有另一笔认证请求需要单独核对。')
+      return result
+    },
+  })
   function refreshSavedRecovery() {
     if (!alive(id)) return
     if (!recoveryStore) { setSavedRecovery({ scope: sourceScope, snapshot: { records: [], blocked: true, error: new ClientStateError('account_session_unconfirmed'), preserved: [] } }); return }
@@ -208,8 +211,13 @@ export function AccountDetailPage() {
   }
   const secretReads=useRef(new AbortController())
   useEffect(()=>{const controller=new AbortController();secretReads.current=controller;return()=>controller.abort()},[sourceScope])
+  const pendingKeys = usePendingKeys({
+    accountId: id, credentials: control.credentials, run, prepareSaved, settleSaved, alive,
+    secretSignal: () => secretReads.current.signal,
+    onAcknowledged: async () => { await resource.refresh(); if (alive(id)) toast('已确认保存，未改变邮箱状态或凭据效力。', 'success') },
+  })
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; generation.current++; lock.current = false; intent.current = null } }, [])
-  useEffect(() => { generation.current++; lock.current = false; setBusy(''); setActionError(null); setRecovery(null); setConfirm(null); setSummary(null); setAddOpen(false); setAppleOpen(false); setAppleError(null); setAppleResult(null); setInFlightRecord(null); knownProviderRef.current = null; setSourceSecret(null); setAppleForm({ appleId: '', password: '', region: 'global', code: '', challengeId: '', flow: '' }); intent.current = null; setKeysOpen(false); setKeys(null); setKeysMore(false); setKeysSaved(false); setKeysError(null); setKeysRefreshFeedback(false); refreshSavedRecovery() }, [sourceScope])
+  useEffect(() => { generation.current++; lock.current = false; setBusy(''); setActionError(null); setRecovery(null); setConfirm(null); setSummary(null); setAddOpen(false); appleAuth.resetForScopeChange(); setInFlightRecord(null); knownProviderRef.current = null; setSourceSecret(null); intent.current = null; pendingKeys.reset(); refreshSavedRecovery() }, [sourceScope])
   useEffect(() => { const refresh = () => refreshSavedRecovery(); window.addEventListener('storage', refresh); return () => window.removeEventListener('storage', refresh) }, [sourceScope, recoveryStore])
   useEffect(() => {
     const refresh = (event: Event) => { const changedId: unknown = (event as CustomEvent).detail?.accountId; if (!changedId || changedId === id) void resource.refresh() }
@@ -225,19 +233,8 @@ export function AccountDetailPage() {
     catch (error) { if (alive(id)) { if (unknownMutation(error) && !queryOnly && !recoveryStore?.inspect(id).records.some(record => !sameAccountRecovery(knownProviderRef.current, record))) setRecovery(previous => previous || {kind:'metadata'}); if (failure) failure(error); else reportError(error, confirm || addOpen ? 'form' : queryOnly ? 'read' : 'action', setActionError) }; return false }
     finally { if (ticket === generation.current && alive(id)) { lock.current = false; setBusy(''); setInFlightRecord(null); refreshSavedRecovery() } }
   }
-  function openApple(next: Intent = null) {
-    intent.current = next; setAppleStep(applePending || knownProviderRef.current ? 'verification' : 'login'); setAppleError(null)
-    setAppleForm({ appleId: apple?.appleId || account?.email || '', password: '', region: apple?.region || 'global', code: '', challengeId: '', flow: '' }); if (!applePending && !knownProviderRef.current) {setAppleResult(null);setAppleStep('login')}; setAppleOpen(true)
-    if (applePending) void querySaved(applePending)
-  }
-  function closeApple() {
-    if (busy) return
-    setAppleOpen(false); intent.current = null; setAppleError(null)
-    setAppleForm(previous => ({ ...previous, password: '', code: '', challengeId: '', flow: '' }))
-  }
-  function appleFailure(error: unknown, next: Intent) { if (appleInvalid(error)) openApple(next); else setActionError(error) }
   async function syncAliases() {
-    if (!authenticated) { openApple('sync-aliases'); return }
+    if (!authenticated) { appleAuth.openApple('sync-aliases'); return }
     await performSyncAliases()
   }
   async function performSyncAliases(knownAuthResume=false) {
@@ -248,11 +245,11 @@ export function AccountDetailPage() {
       setSummary(receipt); changed(id); await resource.refresh()
       const skipped = receipt.skipped_forward ? `，${receipt.skipped_forward} 个因转发目的地不同而跳过` : ''
       toast(`目录同步完成，新登记 ${receipt.imported} 个地址${skipped}。`, 'success')
-    }, error => appleFailure(error, 'sync-aliases'),false,knownAuthResume)
+    }, error => appleAuth.appleFailure(error, 'sync-aliases'),false,knownAuthResume)
   }
   async function setAuto(enabled: boolean) {
     if (enabled && !account?.enabled) { setActionError(new Error('主号已停用，请先启用主号。')); return }
-    if (enabled && !authenticated) { openApple('enable-auto'); return }
+    if (enabled && !authenticated) { appleAuth.openApple('enable-auto'); return }
     await performAuto(enabled)
   }
   async function performAuto(enabled: boolean,knownAuthResume=false) {
@@ -263,36 +260,7 @@ export function AccountDetailPage() {
         if (enabled) await control.creation.enable(id,{expected_revision:policy.revision}); else await control.creation.disable(id,{expected_revision:policy.revision}) }
       catch(error) { if(alive(id)&&unknownMutation(error)) setRecovery({kind:'auto'}); throw error }
       if (!alive(id)) return; await resource.refresh(); toast(enabled ? '自动创建已开启。' : '自动创建已关闭。', 'success')
-    }, error => appleFailure(error, enabled ? 'enable-auto' : null),false,knownAuthResume)
-  }
-  async function submitApple(event: FormEvent) {
-    event.preventDefault(); if (busy || applePending || appleStep === 'verification' && appleAction === 'trust_browser') return
-    if (appleStep === 'login' && !appleForm.password) { setAppleError(new Error('请填写 Apple 账户密码。')); return }
-    const action = appleStep === 'login' ? 'login' : appleAction
-    if (!action) return
-    if ((action === 'verify_device_code' || action === 'verify_sms') && !/^\d{6}$/.test(appleForm.code.trim())) { setAppleError(new Error('请输入 6 位数字验证码。')); return }
-    if (action === 'verify_security_key') {setAppleError(new Error('Apple 原站硬件安全密钥交接尚未完成，请勿将此流程视为成功。'));return}
-    let resume:Intent=null
-    setAppleError(null)
-    await run('apple-auth', async () => {
-      let step: ProviderAction | null = action
-      let current = appleResult
-      try {
-        while (step && alive(id)) {
-          const request_key = newOperationKey('apple')
-          const body = step === 'login' ? null : buildProviderActionInput(step, request_key, current, appleForm.code, phone)
-          const original = prepareSaved({kind:'provider',source_id:id,action:step,request_key})
-          try {
-            const response = body === null ? await control.providerSessions.login(id,{request_key,password:appleForm.password}) : await control.providerSessions.action(id,body)
-            if (!alive(id)) return
-            current = response.result
-            resume = await applyApple(current, original)
-            step = nextAppleLoginAction(current)
-          } catch(error) {providerFailure(original,error);throw error}
-        }
-      } finally {if(alive(id))setAppleForm(previous=>({...previous,password:'',code:''}))}
-    },setAppleError)
-    if(resume&&alive(id))await resumeAfterConfirmedAuth(resume)
+    }, error => appleAuth.appleFailure(error, enabled ? 'enable-auto' : null),false,knownAuthResume)
   }
   function prepareSaved(input: AccountRecoveryInput): AccountRecovery {
     if (!recoveryActions) throw new ClientStateError('account_session_unconfirmed')
@@ -306,62 +274,7 @@ export function AccountDetailPage() {
     if (!recoveryActions?.settle(original)) return
     refreshSavedRecovery()
   }
-  function providerFailure(original:AccountRecovery,error:unknown){
-    if(!alive(id))return
-    if(error instanceof ControlError&&error.outcome==='not_sent')settleSaved(original)
-    else intent.current=null
-  }
-  async function applyApple(result:ProviderAuthResult,original:AccountRecovery,fromQuery=false):Promise<Intent>{
-    if(!alive(id)||original.kind!=='provider')return null
-    setAppleResult(result)
-    setAppleStep(result.state==='failed' || result.state==='expired' || result.state==='password' && !result.next_action ? 'login' : 'verification')
-    if (result.next_action === 'verify_sms' || result.next_action === 'verify_device_code') {
-      setFactor(result.next_action === 'verify_sms' ? 'sms' : 'device')
-    }
-    setPhone(previous=>result.options?.phones.some(p=>p.id===previous)?previous:result.options?.phones[0]?.id||'')
-    if(fromQuery)intent.current=null
-    const disposition=providerRecoveryDisposition(result)
-    setAppleError(appleReceiptError(result, providerLabels[original.action]))
-    const previous=knownProviderRef.current
-    if(previous&&!sameAccountRecovery(previous,original) && result.durable && result.receipt) settleSaved(previous)
-    if(disposition==='pending'){intent.current=null;knownProviderRef.current=null;setAppleOpen(true);refreshSavedRecovery();return null}
-    if(disposition==='continue'){knownProviderRef.current=original;setAppleOpen(true);refreshSavedRecovery()}
-    else{settleSaved(original);knownProviderRef.current=null;refreshSavedRecovery()}
-    if(original.action==='clear_authentication'&&result.receipt?.outcome==='accepted'){
-      setAppleOpen(false);setRecovery(null);setSummary(null);await resource.refresh();return null
-    }
-    if(result.state==='complete'&&result.session?.authenticated&&result.durable&&result.receipt?.outcome==='accepted'){
-      const resume=fromQuery?null:intent.current;intent.current=null;setAppleOpen(false);setRecovery(null);await resource.refresh();if(alive(id))toast('Apple 会话已确认。','success');return resume
-    }
-    return null
-  }
   async function resumeAfterConfirmedAuth(next:Exclude<Intent,null>){if(next==='sync-aliases')await performSyncAliases(true);else await performAuto(true,true)}
-  async function explicitAppleAction(action:'send_device_code'|'send_sms'|'trust_browser'|'decline_trust'){
-    if(applePending || busy || (action==='trust_browser' || action==='decline_trust') && appleAction!=='trust_browser')return
-    const request_key=newOperationKey('apple')
-    let resume:Intent=null
-    setAppleError(null)
-    await run(action,async()=>{const body=buildProviderActionInput(action, request_key, appleResult, appleForm.code, phone),original=prepareSaved({kind:'provider',source_id:id,action,request_key});try{const result=await control.providerSessions.action(id,body);if(alive(id))resume=await applyApple(result.result,original)}catch(error){providerFailure(original,error);throw error}},setAppleError)
-    if(resume&&alive(id))await resumeAfterConfirmedAuth(resume)
-  }
-  async function queryApple(){if(applePending){setAppleError(null);await querySaved(applePending)}}
-  async function restartExpiredApple() {
-    if (!appleResult || appleResult.state !== 'expired' || !recoveryStore || !recoveryActions) return
-    const token = appleResult.challenge_token
-    await run('apple-restart', async () => {
-      for (const record of recoveryStore.read(id)) {
-        if (record.kind !== 'provider') continue
-        const query = await recoveryActions.query(control,record,secretReads.current.signal)
-        if (!alive(id)) return
-        if (query.kind !== 'provider' || query.result.challenge_token !== token || query.result.state !== 'expired' || !query.result.durable) {
-          throw new Error('还有另一笔认证请求需要单独核对。')
-        }
-        recoveryStore.archiveExpiredProvider(record, query.result)
-      }
-      knownProviderRef.current=null; intent.current=null; setAppleResult(null); setAppleError(null); setAppleStep('login')
-      setAppleForm(previous => ({...previous,password:'',code:''}));refreshSavedRecovery()
-    },setAppleError,true)
-  }
   async function syncMail() {
     await run('mail-sync', async () => { try {const result = await control.synchronization.wake(id); if (!alive(id)) return; await resource.refresh(); toast(result.result.disposition==='coalesced'?'已合并到当前同步轮次。':'同步已入队，将持续刷新处理进度。', 'success')}catch(error){if(alive(id)&&unknownMutation(error))setRecovery({kind:'sync'});throw error} })
   }
@@ -369,7 +282,7 @@ export function AccountDetailPage() {
     const action = confirm
     if (!action || !account) return
     const success = await run(action, async () => {
-      if (action === 'disconnect') { const request_key=newOperationKey('apple_clear'),original=prepareSaved({kind:'provider',source_id:id,action:'clear_authentication',request_key});const result=await control.providerSessions.clear(id,{request_key});if(!alive(id))return;await applyApple(result.result,original);if(!alive(id))return;if(result.result.receipt?.outcome!=='accepted')throw appleReceiptError(result.result, '退出 Apple') ?? new Error('请查询原退出请求，核对登录状态。');setSummary(null);toast('Apple 认证已清除。','success') }
+      if (action === 'disconnect') { const request_key=newOperationKey('apple_clear'),original=prepareSaved({kind:'provider',source_id:id,action:'clear_authentication',request_key});const result=await control.providerSessions.clear(id,{request_key});if(!alive(id))return;await appleAuth.applyApple(result.result,original);if(!alive(id))return;if(result.result.receipt?.outcome!=='accepted')throw appleReceiptError(result.result, '退出 Apple') ?? new Error('请查询原退出请求，核对登录状态。');setSummary(null);toast('Apple 认证已清除。','success') }
       else { await control.accounts.patch(id,{expected_revision:account.raw.revision,enabled:action==='enable'}); if (alive(id)) toast(action === 'enable' ? '主号已启用。' : '主号已停用。', 'success') }
       if (alive(id)) { setConfirm(null); changed(id); await resource.refresh() }
     })
@@ -394,71 +307,24 @@ export function AccountDetailPage() {
     if (!Number.isInteger(value) || value < 1 || value > 1000) { setActionError(new Error('生成数量必须是 1 到 1000 之间的整数。')); return }
     await run('random', async () => { const result = await control.addresses.random({source_id:id,count:value,label:'',group_id:null,credential_profile:'mailbox'}); if (!alive(id)) return; changed(id); await resource.refresh(); toast(`已生成 ${result.result.length} 个随机邮箱。`, 'success') })
   }
-  async function loadKeys() {
-    setKeysOpen(true); setKeysSaved(false); setKeysError(null)
-    await run('keys-load', async () => {
-      const result=(await control.credentials.pending(id,{limit:1000})).result
-      if(!alive(id))return
-      setKeys(result.items.map(delivery=>({delivery})));setKeysMore(result.next_after_id!==null)
-    }, setKeysError,true)
-  }
-  async function revealKeys(full=false){
-    const selected=keys;if(!selected)return
-    setKeysSaved(false)
-    await run(full ? 'keys-reveal-full' : 'keys-reveal',async()=>{
-      for(const entry of selected){if(!alive(id))return
-        if(full){
-          if(!entry.delivery.bundle_available||entry.revoked)continue
-          const original=(await control.credentials.revealPending(id,entry.delivery.delivery_key,secretReads.current.signal)).result
-          if(!alive(id))return
-          if(original.revoked){setKeys(previous=>previous?.map(item=>item.delivery.delivery_key===entry.delivery.delivery_key?{delivery:original.delivery,apiKey:original.secret.api_key,revoked:true,links:null}:item)??null);continue}
-          const result=(await control.credentials.revealPendingBundle(id,entry.delivery.delivery_key,entry.delivery.generation,secretReads.current.signal)).result
-          if(alive(id))setKeys(previous=>previous?.map(item=>item.delivery.delivery_key===entry.delivery.delivery_key?{delivery:result.delivery,bundle:result.bundle,apiKey:result.bundle.api.key,links:result.links,revoked:false}:item)??null)
-        }else{
-          const result=(await control.credentials.revealPending(id,entry.delivery.delivery_key,secretReads.current.signal)).result
-          if(alive(id))setKeys(previous=>previous?.map(item=>item.delivery.delivery_key===entry.delivery.delivery_key?{...item,delivery:result.delivery,apiKey:result.secret.api_key,revoked:result.revoked,links:result.links}:item)??null)
-        }
-      }
-    },setKeysError,true)
-  }
-  async function completeKeys(){
-    const selected=keys?.filter(entry=>entry.delivery.current&&!entry.delivery.deleted&&entry.delivery.lifecycle==='confirmed'&&!entry.delivery.bundle_available&&!entry.revoked)
-    if(!selected?.length)return
-    setKeysSaved(false)
-    await run('keys-complete',async()=>{
-      for(const entry of selected){if(!alive(id))return
-        const original=prepareSaved({kind:'complete',source_id:id,delivery_key:entry.delivery.delivery_key,generation:entry.delivery.generation})
-        const result=(await control.credentials.completePending(id,entry.delivery.delivery_key,entry.delivery.generation)).result
-        if(alive(id)){settleSaved(original);setKeys(previous=>previous?.map(item=>item.delivery.delivery_key===entry.delivery.delivery_key?{...item,delivery:result}:item)??null)}
-      }
-    },setKeysError)
-  }
-  async function ackKeys() {
-    if (!keysSaved || !keys?.length || !jsonlExport) return
-    const selected=keys.filter(item=>item.apiKey||item.bundle).map(item=>item.delivery.delivery_key)
-    if(selected.length!==keys.length)return
-    await run('keys-ack', async () => { const original=prepareSaved({kind:'ack',source_id:id,delivery_keys:selected});await control.credentials.acknowledge(id,selected);if (!alive(id)) return;settleSaved(original);setKeys([]);setKeysSaved(false);await resource.refresh();if(alive(id))toast('已确认保存，未改变邮箱状态或凭据效力。','success') }, setKeysError)
-  }
   async function querySaved(original:AccountRecovery){
     if(!recoveryActions||!alive(id))return
     intent.current=null
     await run('query-saved:'+accountRecoveryLabel(original),async()=>{
       const result=await recoveryActions.query(control,original,secretReads.current.signal)
       if(!alive(id))return
-      if(result.kind==='provider'){await applyApple(result.result,original,true);return}
+      if(result.kind==='provider'){await appleAuth.applyApple(result.result,original,true);return}
       if(result.kind==='hme'){
         if(result.result.operation.state==='confirmed'||result.result.operation.state==='failed')settleSaved(original)
         if(result.result.operation.state==='confirmed'){setAddOpen(false);changed(original.source_id)}
         else setActionError(new ReceiptError(hmeResultHint(result.result), {code:result.result.operation.error_code || result.result.warning?.code,requestId:result.result.operation.operation_key}))
       }else if(result.kind==='ack'){
-        if(result.acknowledged){settleSaved(original);setKeys([]);setKeysSaved(false)}
-        else setKeysError(new Error('原确认仍有待核对记录，请保留凭据，不要重新提交。'))
+        pendingKeys.applyQueryAck(original, result.acknowledged)
       }else{
-        settleSaved(original);setKeysSaved(false);setKeysError(null);setKeysOpen(true)
-        setKeys(previous=>previous?.some(item=>item.delivery.delivery_key===result.item.delivery.delivery_key)?previous.map(item=>item.delivery.delivery_key===result.item.delivery.delivery_key?result.item:item):[...(previous??[]),result.item])
+        pendingKeys.applyQueryComplete(original, result.item)
       }
       if(alive(id))await resource.refresh()
-    },original.kind === 'provider' ? error => { setAppleError(error); setAppleOpen(true) } : setActionError,true)
+    },original.kind === 'provider' ? error => appleAuth.showError(error) : setActionError,true)
   }
   async function queryRecovery(){const original=recovery;if(!original)return;await run('query-original',async()=>{
     if(original.kind==='auto'){await control.creation.get(id);if(alive(id))setRecovery(null)}
@@ -468,35 +334,18 @@ export function AccountDetailPage() {
   },setActionError,true)}
   async function resolveAttempt(){const attempt=schedule?.raw?.pending_attempt;if(!attempt)return;await run('resolve-attempt',async()=>{try{await control.creation.resolve(id,attempt.id)}catch(error){if(alive(id)&&unknownMutation(error))setRecovery({kind:'attempt',id:attempt.id});throw error};if(alive(id))await resource.refresh()})}
   async function revealSource(){await run('source-reveal',async()=>{const value=await control.accounts.reveal(id);if(alive(id))setSourceSecret(value.result.credentials.imap_password)},undefined,true)}
-  const exports=pendingKeyExports(keys??[],window.location.origin),otpExport=exports.otp,imapExport=exports.imap,jsonlExport=exports.jsonl
-  const blocked=Boolean(busy)||recovery!==null||recoverySnapshot.blocked||visibleRecoveries.length>0
-  const receiptError = appleError instanceof ReceiptError
-  const appleErrorTitle = receiptError && appleResult?.receipt ? ({
-    login: 'Apple 登录未完成', verify_device_code: '设备验证码未通过', verify_sms: '短信验证码未通过',
-    send_device_code: '设备验证码发送未确认', send_sms: '短信发送未完成', trust_browser: '浏览器信任未完成',
-    exchange_token: '登录会话未建立',
-  } as Partial<Record<ProviderAction, string>>)[appleResult.receipt.action] : undefined
-  const appleAction = appleVerificationAction(appleResult, factor)
-  const submittingApple = busy === 'apple-auth'
-  const appleLoadingLabel = inFlightRecord?.kind === 'provider' ? '正在' + providerLabels[inFlightRecord.action] + '…' : '正在登录…'
-  const appleActionLabel = appleAction && providerLabels[appleAction] || (appleAction === 'verify_security_key' ? '验证安全密钥' : 'Apple 认证')
-  const choosingTrust = appleStep === 'verification' && appleAction === 'trust_browser'
-  const progressStep = inFlightRecord?.kind === 'provider' && busy ? inFlightRecord.action : null
-  const appleNeedsCode = appleStep === 'verification' && (appleAction === 'verify_device_code' || appleAction === 'verify_sms')
   if (!account || account.id !== id) return <div className="stack"><PageHeader title="主号详情" actions={<Button variant="ghost" asChild><Link to="/accounts"><ArrowLeft size={14} /> 返回</Link></Button>} />{resource.error ? <><Alert context="read" error={resource.error} /><RefreshButton variant="outline" pending={resource.loading || resource.manualRefreshing} onRefresh={resource.refresh} loadingLabel="重新读取中…">重新读取</RefreshButton></> : <Panel><Loading label="正在读取主号…" /></Panel>}</div>
   return <div className="stack"><PageHeader eyebrow={<Link className="text-link" to="/accounts">WORKSPACE / ACCOUNTS</Link>} title={accountIdentity(account)} description={account.name || '管理连接、Apple 会话与所属隐私邮箱。'} actions={<><Button variant="outline" disabled={blocked || !account.enabled || account.syncProgress?.active} aria-busy={busy === 'mail-sync' || !!account.syncProgress?.active} onClick={() => void syncMail()}><RefreshIcon refreshing={busy === 'mail-sync' || !!account.syncProgress?.active} size={14} />{busy === 'mail-sync' || account.syncProgress?.active ? '同步处理中' : '同步邮件'}</Button><Button variant="secondary" asChild><Link to={`/accounts/${id}/edit`}>编辑主号</Link></Button></>} />
-    {(actionError && !confirm && !addOpen || resource.error) && <Alert context={!confirm && !addOpen && actionError ? 'action' : 'read'} error={!confirm && !addOpen && actionError || resource.error} attention={actionError ? "focus" : "notify"} />}{resource.data?.errors.map((error,index)=><Alert key={index} context="read" error={error}/>)}{recovery && <Alert tone="warning"><div className="stack"><span>原操作结果尚未确认，保留原引用，仅查询，不会重新提交。</span>{recovery.kind==='attempt'&&<code>原尝试 #{recovery.id}</code>}<Button variant="outline" disabled={Boolean(busy)} loading={busy === 'query-original'} loadingLabel="正在查询…" onClick={()=>void queryRecovery()}>查询原操作结果</Button></div></Alert>}
-    {recoverySnapshot.blocked&&<Alert tone="warning"><div className="stack"><span>原操作记录暂不可完整读取或保存。已读取的原标识仍可查询；新的提交暂时停用，请保留浏览器数据。</span><Button variant="outline" disabled={Boolean(busy)} onClick={refreshSavedRecovery}>重新读取操作记录</Button></div></Alert>}
-    {visibleRecoveries.some(record => !appleOpen || record.kind !== 'provider')&&<Alert tone="warning"><div className="stack"><span>已保留主号 #{id} 的原操作引用。查询不会重新提交、确认凭据或发起新的认证动作。</span>{visibleRecoveries.filter(record => !appleOpen || record.kind !== 'provider').map(original=><div className="stack" key={accountRecoveryLabel(original)}><details><summary>查看原操作标识</summary><code className="mono break-all">{accountRecoveryLabel(original)}</code></details><div className="row-actions"><CopyButton value={accountRecoveryCopyValue(original)} label="复制原标识"/><Button variant="outline" disabled={Boolean(busy)} loading={busy === 'query-saved:'+accountRecoveryLabel(original)} loadingLabel="正在查询…" onClick={()=>void querySaved(original)}>查询原请求</Button></div></div>)}</div></Alert>}
+    <DetailBanners accountId={id} busy={busy} errors={{ action: actionError, resource: resource.error, read: resource.data?.errors, actionSuppressed: Boolean(confirm) || addOpen }} recovery={recovery} saved={{ blocked: recoverySnapshot.blocked, records: visibleRecoveries, appleOpen: appleAuth.open }} actions={{ onQueryRecovery: () => void queryRecovery(), onRefreshSavedRecovery: refreshSavedRecovery, onQuerySaved: original => void querySaved(original) }} />
     <ImapPanel account={account} id={id} custom={custom} authenticated={authenticated} blocked={blocked} busy={busy} sourceSecret={sourceSecret} onRevealSource={() => void revealSource()} onCloseSecret={() => setSourceSecret(null)} />
-    <ApplePanel account={account} custom={custom} apple={apple ?? null} applePending={applePending} schedule={schedule ?? null} summary={summary} id={id} authenticated={authenticated} blocked={blocked} busy={busy} count={count} onCountChange={setCount} onSyncAliases={() => void syncAliases()} onSetAuto={enabled => void setAuto(enabled)} onOpenApple={() => openApple()} onDisconnect={() => { setActionError(null); setConfirm('disconnect') }} onCreateAppleAlias={() => { setAppleCreate(true); setAliasDraft({ address: '', label: '' }); setAddOpen(true) }} onLoadKeys={() => void loadKeys()} onResolveAttempt={() => void resolveAttempt()} onGenerate={() => void generate()} />
+    <ApplePanel account={account} custom={custom} apple={apple ?? null} applePending={applePending} schedule={schedule ?? null} summary={summary} id={id} authenticated={authenticated} blocked={blocked} busy={busy} count={count} onCountChange={setCount} onSyncAliases={() => void syncAliases()} onSetAuto={enabled => void setAuto(enabled)} onOpenApple={() => appleAuth.openApple()} onDisconnect={() => { setActionError(null); setConfirm('disconnect') }} onCreateAppleAlias={() => { setAppleCreate(true); setAliasDraft({ address: '', label: '' }); setAddOpen(true) }} onLoadKeys={() => void pendingKeys.load()} onResolveAttempt={() => void resolveAttempt()} onGenerate={() => void generate()} />
     <Panel title="所属隐私邮箱" description="搜索、分组、复制、轮换、停用和发信均使用当前主号范围。" actions={<Button variant="outline" disabled={blocked} onClick={() => { setAliasDraft({ address: '', label: '' }); setAppleCreate(false); setActionError(null); setAddOpen(true) }}><Plus size={14} /> 手动登记</Button>}><AliasList accountId={id} embedded /></Panel>
     <Panel title="主号操作" description="停用会阻止所属邮箱取件。删除主号会撤销本地访问并进入可查询的清理流程。远端 Apple 账号与邮箱保持。"><div className="row-actions"><Button variant="outline" disabled={blocked} onClick={() => { setActionError(null); setConfirm(account.enabled ? 'disable' : 'enable') }}>{account.enabled ? '停用主号' : '启用主号'}</Button><Button variant="destructive" disabled={blocked} onClick={() => setConfirm('delete')}>删除主号</Button></div></Panel>
     <Modal open={Boolean(confirm) && confirm !== 'delete'} onOpenChange={open => { if (!open && !busy) setConfirm(null) }} title={confirm === 'delete' ? '永久删除主号' : confirm === 'disconnect' ? '退出 Apple 登录' : confirm === 'disable' ? '停用主号' : '启用主号'} description={confirm === 'delete' ? `仅删除空主号 ${accountIdentity(account)}。如有关联数据，服务器会拒绝删除并保留它们。` : confirm === 'disconnect' ? '退出后，目录同步、自动创建和发信可能需要重新登录 Apple。IMAP 连接单独管理。' : confirm === 'disable' ? '所属隐私邮箱的全部取件凭据会立即失效，并停止此主号的同步。' : '恢复主号同步与所属邮箱的取件能力。'} footer={<><Button variant="outline" disabled={blocked} onClick={() => setConfirm(null)}>取消</Button><Button variant={confirm === 'delete' || confirm === 'disable' ? 'destructive' : 'default'} disabled={blocked} loading={Boolean(busy)} loadingLabel="正在处理…" onClick={() => void confirmAction()}>确认操作</Button></>}>{Boolean(actionError) && <Alert error={actionError} attention="focus">{accountErrorHint(actionError)}</Alert>}<p className="mono">{accountIdentity(account)}</p></Modal>
     {confirm === 'delete' && <LocalCleanupDialog key={id} sourceID={id} revision={account.raw.revision} confirmation={account.raw.address_namespace} onClose={() => setConfirm(null)} onAccepted={() => { changed(id); navigate('/accounts', { replace: true }) }} />}
 
     <Modal open={addOpen} onOpenChange={open => { if (!busy) setAddOpen(open) }} title={appleCreate?'创建 Apple 隐私邮箱':'手动登记邮箱'} description={appleCreate?'只发送一次明确创建请求；结果未确认时查询原请求，不重新创建。':custom ? `填写 @${account.emailSuffix} 下的地址，仅登记本地取件身份。` : '登记已经存在的隐私邮箱地址；此操作不会在 Apple 创建新地址。'} footer={<><Button variant="outline" disabled={blocked} onClick={() => setAddOpen(false)}>取消</Button><Button type="submit" form="register-alias" disabled={blocked} loading={busy === 'add'} loadingLabel="正在处理…">{appleCreate?'创建隐私邮箱':'登记邮箱'}</Button></>}><form id="register-alias" className="stack" onSubmit={addAlias}>{!appleCreate && <Field label="邮箱地址"><Input required type="email" value={aliasDraft.address} disabled={blocked} onChange={e => setAliasDraft(previous => ({ ...previous, address: e.target.value }))} /></Field>}<Field label="用途备注"><Input maxLength={100} value={aliasDraft.label} disabled={blocked} onChange={e => setAliasDraft(previous => ({ ...previous, label: e.target.value }))} /></Field>{Boolean(actionError) && <Alert error={actionError} attention="focus">{accountErrorHint(actionError)}</Alert>}</form></Modal>
-    <AppleAuthModal open={appleOpen} applePending={applePending} appleResult={appleResult} blocked={blocked} busy={busy} inFlightRecord={inFlightRecord} intent={intent.current} appleStep={appleStep} appleForm={appleForm} appleError={appleError} phone={phone} factor={factor} appleAction={appleAction} appleActionLabel={appleActionLabel} appleLoadingLabel={appleLoadingLabel} choosingTrust={choosingTrust} progressStep={progressStep} appleNeedsCode={appleNeedsCode} appleErrorTitle={appleErrorTitle} submittingApple={submittingApple} receiptError={receiptError} onClose={closeApple} onSubmit={submitApple} onExplicitAction={action => void explicitAppleAction(action)} onQuerySaved={() => void queryApple()} onRestartExpired={() => void restartExpiredApple()} onBackToLogin={() => { setAppleStep('login'); setAppleError(null); setAppleForm(previous => ({ ...previous, password: '', code: '' })) }} onFormChange={patch => setAppleForm(previous => ({ ...previous, ...patch }))} onFactorChange={next => { setFactor(next); setAppleError(null); setAppleForm(previous => ({ ...previous, code: '' })) }} onPhoneChange={next => { setPhone(next); setAppleError(null); setAppleForm(previous => ({ ...previous, code: '' })) }} />
-    <PendingKeysModal open={keysOpen} onOpenChange={open => { if (!busy) { setKeysOpen(open); if (!open) { setKeys(null); setKeysSaved(false); setKeysRefreshFeedback(false) } } }} keys={keys} keysMore={keysMore} keysSaved={keysSaved} keysError={keysError} busy={busy} blocked={blocked} recovery={recovery} keyExports={pendingKeyExports(keys ?? [], window.location.origin)} keysRefreshFeedback={keysRefreshFeedback} onLoad={() => void loadKeys()} onReveal={full => void revealKeys(full)} onComplete={() => void completeKeys()} onAck={() => void ackKeys()} onSavedChange={checked => setKeysSaved(checked)} onRefreshFeedbackChange={setKeysRefreshFeedback} />
+    <AppleAuthModal {...appleAuth.modalProps} />
+    <PendingKeysModal open={pendingKeys.open} onOpenChange={open => pendingKeys.handleOpenChange(open, busy)} keys={pendingKeys.keys} keysMore={pendingKeys.more} keysSaved={pendingKeys.saved} keysError={pendingKeys.error} busy={busy} blocked={blocked} recovery={recovery} keyExports={pendingKeys.exports} keysRefreshFeedback={pendingKeys.refreshFeedback} onLoad={() => void pendingKeys.load()} onReveal={full => void pendingKeys.reveal(full)} onComplete={() => void pendingKeys.complete()} onAck={() => void pendingKeys.ack()} onSavedChange={checked => pendingKeys.setSaved(checked)} onRefreshFeedbackChange={pendingKeys.setRefreshFeedback} />
   </div>
 }
