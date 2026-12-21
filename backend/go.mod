@@ -10,6 +10,7 @@ require (
 	github.com/jackc/pgx/v5 v5.9.2
 	github.com/microcosm-cc/bluemonday v1.0.27
 	github.com/yuin/goldmark v1.8.6
+	go.uber.org/goleak v1.3.0
 	golang.org/x/crypto v0.60.0
 	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.50.0

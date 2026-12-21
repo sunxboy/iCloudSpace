@@ -2,7 +2,7 @@ import { Alert, Badge, Button, Checkbox, CopyButton, Empty, Modal } from '../../
 import { RefreshButton } from '../../components/refresh-button'
 import { RefreshRegion } from '../../components/refresh-region'
 import { accountErrorHint, pendingKeyMaterialStatus, pendingKeyStatus, type PendingKeyView } from './model'
-import type { Recovery } from '../accounts'
+import type { Recovery } from './recovery'
 
 export interface PendingKeyExports { otp: string | null; imap: string | null; jsonl: string }
 

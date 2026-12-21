@@ -23,3 +23,9 @@ frontend/src/docs/content.ts:curl-auth-header:7
 # as the same false positives). The durable fix is the path allowlist
 # in .gitleaks.toml ([allowlist] paths = frontend/dist/), which keeps
 # working across rebuilds. Do NOT re-add dist fingerprints here.
+# 6. frontend/src/features/account-detail.test.tsx:363 (commit 14ab93d) —
+#    sequential-hex test fixture operation_key added by the Cycle-4
+#    closeout banner tests; triaged false positive (invented test data,
+#    no account access). Working-tree fixture since changed to a
+#    low-entropy placeholder; this fingerprint covers history scans.
+14ab93ded68918550a5cd320adacac1885598752:frontend/src/features/account-detail.test.tsx:generic-api-key:363
