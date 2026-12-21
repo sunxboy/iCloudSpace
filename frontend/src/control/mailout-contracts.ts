@@ -68,22 +68,25 @@ function cid(value: unknown): string {
   if (text && (/[\s\p{Cc}<>"']/u.test(text) || /^cid:/i.test(text))) throw new ContractError('mailout_cid')
   return text
 }
+
+// Validates one draft attachment against the shared size budget and the
+// content-id uniqueness set, returning its wire form.
+function mailoutAttachmentInput(value: unknown, budget: { total: number; identifiers: Set<string> }) {
+  const file = mailoutObject(value), filename = mailoutText(file.filename, 255, true), media_type = mailoutText(file.media_type, 4096, true)
+  const content_id = cid(file.content_id), inline = mailoutBoolean(file.inline)
+  if (filename === '.' || filename === '..' || filename.trim() !== filename || /[\/\\\p{Cc}]/u.test(filename) || /[\p{Cc}]/u.test(media_type) || !(file.bytes instanceof Uint8Array)) throw new ContractError('mailout_attachment')
+  budget.total += file.bytes.byteLength
+  const declaredMedia = media_type.split(';', 1)[0].trim().toLowerCase()
+  if (budget.total > 10 << 20 || content_id && budget.identifiers.has(content_id) || inline && (!content_id || !['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(declaredMedia))) throw new ContractError('mailout_attachment')
+  if (content_id) budget.identifiers.add(content_id)
+  return { filename, media_type, content_id, inline, bytes: base64(file.bytes) }
+}
 export function mailoutDraftInput(value: MailoutDraft) {
   const data = mailoutObject(value), body = mailoutObject(data.body)
   const subject = mailoutText(data.subject, 998)
   if (!subject.trim() || /[\p{Cc}]/u.test(subject) || !Array.isArray(data.attachments) || data.attachments.length > 10 || !mailoutText(body.source, 100 << 10).trim() && data.attachments.length === 0) throw new ContractError('mailout_draft')
-  let total = 0
-  const identifiers = new Set<string>()
-  const attachments = data.attachments.map((value) => {
-    const file = mailoutObject(value), filename = mailoutText(file.filename, 255, true), media_type = mailoutText(file.media_type, 4096, true)
-    const content_id = cid(file.content_id), inline = mailoutBoolean(file.inline)
-    if (filename === '.' || filename === '..' || filename.trim() !== filename || /[\/\\\p{Cc}]/u.test(filename) || /[\p{Cc}]/u.test(media_type) || !(file.bytes instanceof Uint8Array)) throw new ContractError('mailout_attachment')
-    total += file.bytes.byteLength
-    const declaredMedia = media_type.split(';', 1)[0].trim().toLowerCase()
-    if (total > 10 << 20 || content_id && identifiers.has(content_id) || inline && (!content_id || !['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(declaredMedia))) throw new ContractError('mailout_attachment')
-    if (content_id) identifiers.add(content_id)
-    return { filename, media_type, content_id, inline, bytes: base64(file.bytes) }
-  })
+  const budget = { total: 0, identifiers: new Set<string>() }
+  const attachments = data.attachments.map((value) => mailoutAttachmentInput(value, budget))
   return { recipient: mailoutRecipient(data.recipient), subject, body: { format: choice(body.format, ['text', 'markdown', 'html'] as const), source: mailoutText(body.source, 100 << 10) }, attachments }
 }
 export function mailoutPreviewInput(value: MailoutDraft) {

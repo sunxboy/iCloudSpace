@@ -126,68 +126,99 @@ func (a *Authority) EnsurePendingBundle(ctx context.Context, r EnsurePendingRequ
 	if e != nil {
 		return EnsurePendingResult{}, e
 	}
-	hash := Hash(p.APIKey)
-	hasAPI := false
-	for _, g := range snapshot.Grants {
-		if g.Kind == "api_key" {
-			if subtle.ConstantTimeCompare(g.Hash, hash[:]) != 1 {
-				return EnsurePendingResult{}, ErrConflict
-			}
-			hasAPI = true
-		}
-	}
-	if !hasAPI {
+	if !pendingAPIKeyMatches(snapshot.Grants, p.APIKey) {
 		return EnsurePendingResult{}, ErrConflict
 	}
 	result := EnsurePendingResult{SourceID: address.SourceID, AddressID: address.ID, Generation: r.Generation, DeliveryKey: r.DeliveryKey}
-	var envelope []byte
-	var bundleGeneration int64
-	e = tx.QueryRowContext(ctx, `SELECT bundle_envelope,auth_generation FROM space.address_credential_bundles WHERE source_id=$1 AND address_id=$2`, address.SourceID, address.ID).Scan(&envelope, &bundleGeneration)
-	if e == nil {
-		b, e := a.completeBundle(ctx, tx, address, a.clock())
-		if e != nil || b.API.Key != p.APIKey {
-			if e != nil {
-				return EnsurePendingResult{}, e
-			}
-			return EnsurePendingResult{}, ErrConflict
-		}
-		result.AlreadyComplete = true
-		if tx.Commit() != nil {
-			return EnsurePendingResult{}, storageError(ctx)
-		}
-		return result, nil
+	result, done, e := a.completeExistingBundle(ctx, tx, address, p.APIKey, result)
+	if e != nil {
+		return EnsurePendingResult{}, e
 	}
-	if !errors.Is(e, sql.ErrNoRows) {
-		return EnsurePendingResult{}, storageError(ctx)
+	if done {
+		return result, nil
 	}
 	if address.Mailbox {
 		return EnsurePendingResult{}, ErrConflict
 	}
-	b, e := Generate()
-	if e != nil {
+	if e = a.createSupplementBundle(ctx, tx, address, r, p.APIKey); e != nil {
 		return EnsurePendingResult{}, e
-	}
-	b.API.Key = p.APIKey
-	envelope, e = SealBundle(a.box, Owner{InstallationID: a.installationID, AddressID: address.ID, Generation: r.Generation}, b)
-	if e != nil {
-		return EnsurePendingResult{}, e
-	}
-	now := a.clock()
-	if _, e = tx.ExecContext(ctx, `INSERT INTO space.address_credential_bundles(address_id,source_id,bundle_envelope,bundle_version,auth_generation,updated_at) VALUES($1,$2,$3,$4,$5,$6)`, address.ID, address.SourceID, envelope, DocumentVersion, r.Generation, now); e != nil {
-		return EnsurePendingResult{}, storageError(ctx)
-	}
-	for _, g := range modernGrants(b) {
-		hash := Hash(g.raw)
-		_, e = tx.ExecContext(ctx, `INSERT INTO space.address_grants(source_id,address_id,purpose,authenticator_kind,authenticator_hash,hash_scheme,hash_version,auth_generation,issued_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(address_id,purpose,authenticator_kind,authenticator_hash,auth_generation) DO NOTHING`, address.SourceID, address.ID, g.purpose, g.kind, hash[:], HashScheme, HashVersion, r.Generation, now)
-		if e != nil {
-			return EnsurePendingResult{}, storageError(ctx)
-		}
-	}
-	if e = operationlog.RecordAuditTx(ctx, tx, operationlog.ActorRecord(ctx, operationlog.Record{OccurredAt: now, Action: "credentials.supplement", ResourceKind: "address", ResourceRef: strconv.FormatInt(address.ID, 10), Outcome: "success", SourceID: &address.SourceID, Fields: map[string]string{"operation_kind": "mailbox"}})); e != nil {
-		return EnsurePendingResult{}, storageError(ctx)
 	}
 	if a.commit(tx) != nil {
 		return EnsurePendingResult{}, ErrOutcomeUnknown
 	}
 	return result, nil
+}
+
+// pendingAPIKeyMatches requires at least one api_key grant and that every
+// api_key grant hash matches the pending key in constant time.
+func pendingAPIKeyMatches(grants []grantFact, apiKey string) bool {
+	hash := Hash(apiKey)
+	hasAPI := false
+	for _, g := range grants {
+		if g.Kind == "api_key" {
+			if subtle.ConstantTimeCompare(g.Hash, hash[:]) != 1 {
+				return false
+			}
+			hasAPI = true
+		}
+	}
+	return hasAPI
+}
+
+// completeExistingBundle reports done when a credential bundle already
+// exists: it must be complete and carry the original pending API key, and
+// the transaction commits before returning. No bundle row means the caller
+// may create the supplement; any other storage outcome fails closed.
+func (a *Authority) completeExistingBundle(ctx context.Context, tx *sql.Tx, address scopeAddress, apiKey string, result EnsurePendingResult) (EnsurePendingResult, bool, error) {
+	var envelope []byte
+	var bundleGeneration int64
+	e := tx.QueryRowContext(ctx, `SELECT bundle_envelope,auth_generation FROM space.address_credential_bundles WHERE source_id=$1 AND address_id=$2`, address.SourceID, address.ID).Scan(&envelope, &bundleGeneration)
+	if e == nil {
+		b, e := a.completeBundle(ctx, tx, address, a.clock())
+		if e != nil {
+			return EnsurePendingResult{}, false, e
+		}
+		if b.API.Key != apiKey {
+			return EnsurePendingResult{}, false, ErrConflict
+		}
+		result.AlreadyComplete = true
+		if tx.Commit() != nil {
+			return EnsurePendingResult{}, false, storageError(ctx)
+		}
+		return result, true, nil
+	}
+	if !errors.Is(e, sql.ErrNoRows) {
+		return EnsurePendingResult{}, false, storageError(ctx)
+	}
+	return result, false, nil
+}
+
+// createSupplementBundle generates fresh mailbox material around the original
+// pending API key, seals and inserts the bundle with its modern grants, and
+// records the audit fact, all inside the caller's transaction.
+func (a *Authority) createSupplementBundle(ctx context.Context, tx *sql.Tx, address scopeAddress, r EnsurePendingRequest, apiKey string) error {
+	b, e := Generate()
+	if e != nil {
+		return e
+	}
+	b.API.Key = apiKey
+	envelope, e := SealBundle(a.box, Owner{InstallationID: a.installationID, AddressID: address.ID, Generation: r.Generation}, b)
+	if e != nil {
+		return e
+	}
+	now := a.clock()
+	if _, e = tx.ExecContext(ctx, `INSERT INTO space.address_credential_bundles(address_id,source_id,bundle_envelope,bundle_version,auth_generation,updated_at) VALUES($1,$2,$3,$4,$5,$6)`, address.ID, address.SourceID, envelope, DocumentVersion, r.Generation, now); e != nil {
+		return storageError(ctx)
+	}
+	for _, g := range modernGrants(b) {
+		hash := Hash(g.raw)
+		_, e = tx.ExecContext(ctx, `INSERT INTO space.address_grants(source_id,address_id,purpose,authenticator_kind,authenticator_hash,hash_scheme,hash_version,auth_generation,issued_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(address_id,purpose,authenticator_kind,authenticator_hash,auth_generation) DO NOTHING`, address.SourceID, address.ID, g.purpose, g.kind, hash[:], HashScheme, HashVersion, r.Generation, now)
+		if e != nil {
+			return storageError(ctx)
+		}
+	}
+	if e = operationlog.RecordAuditTx(ctx, tx, operationlog.ActorRecord(ctx, operationlog.Record{OccurredAt: now, Action: "credentials.supplement", ResourceKind: "address", ResourceRef: strconv.FormatInt(address.ID, 10), Outcome: "success", SourceID: &address.SourceID, Fields: map[string]string{"operation_kind": "mailbox"}})); e != nil {
+		return storageError(ctx)
+	}
+	return nil
 }

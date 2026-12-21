@@ -103,7 +103,7 @@ func NewService(repository *SQLRepository, sessionTTL time.Duration) (*Service, 
 // silently invalidate imported passwords that predate that policy.
 func (s *Service) Login(ctx context.Context, username, password string) (IssuedSession, error) {
 	username = strings.TrimSpace(username)
-	if username == "" || len(username) > MaxUsernameBytes || password == "" || len(password) > MaxLoginPasswordBytes {
+	if !validLoginInput(username, password) {
 		return IssuedSession{}, ErrInvalidInput
 	}
 	credential, found, err := s.repository.passwordForLogin(ctx, username)
@@ -133,7 +133,7 @@ func (s *Service) Login(ctx context.Context, username, password string) (IssuedS
 	created := time.Now().UTC()
 	issued.ExpiresAt = created.Add(s.ttl)
 	// UnixNano is the canonical time representation; reject overflowing TTLs.
-	if issued.ExpiresAt.UnixNano() <= created.UnixNano() || !time.Unix(0, issued.ExpiresAt.UnixNano()).Equal(issued.ExpiresAt) {
+	if !validSessionExpiry(created, issued.ExpiresAt) {
 		return IssuedSession{}, fmt.Errorf("adminauth: session expiry exceeds canonical time range")
 	}
 	err = s.repository.issueSession(ctx, credential, tokenHash(issued.SessionToken), tokenHash(issued.CSRFToken), created, issued.ExpiresAt)
@@ -141,6 +141,14 @@ func (s *Service) Login(ctx context.Context, username, password string) (IssuedS
 		return IssuedSession{}, err
 	}
 	return issued, nil
+}
+
+func validLoginInput(username, password string) bool {
+	return username != "" && len(username) <= MaxUsernameBytes && password != "" && len(password) <= MaxLoginPasswordBytes
+}
+
+func validSessionExpiry(created, expires time.Time) bool {
+	return expires.UnixNano() > created.UnixNano() && time.Unix(0, expires.UnixNano()).Equal(expires)
 }
 
 func (s *Service) Authenticate(ctx context.Context, rawSession string) (Session, error) {

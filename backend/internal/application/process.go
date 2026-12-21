@@ -186,6 +186,25 @@ func (app *Assembly) Serve(ctx context.Context, httpListener, imapListener net.L
 	var group sync.WaitGroup
 	app.ready.Store(true)
 	defer app.ready.Store(false)
+	app.launchOwners(workers, server, httpListener, imapListener, finished, &group)
+	var result error
+	select {
+	case <-ctx.Done():
+	case owner := <-finished:
+		app.Logs.Ring().Append(operationlog.Event{Level: "error", ErrorCode: "owner_stopped", Fields: map[string]string{"component": owner}})
+		result = ErrServe
+	}
+	// Stop scheduled work first. In-flight HTTP mutations retain their own
+	// contexts through the graceful drain and can persist a final verdict.
+	stop()
+	app.ready.Store(false)
+	requests.stop()
+	return app.drainOwners(server, requests, &group, result)
+}
+
+// launchOwners starts every background owner; each exit is reported on
+// finished and clears readiness so a degraded process is observable.
+func (app *Assembly) launchOwners(workers context.Context, server *http.Server, httpListener, imapListener net.Listener, finished chan<- string, group *sync.WaitGroup) {
 	launch := func(name string, action func() error) {
 		group.Add(1)
 		go func() {
@@ -207,18 +226,12 @@ func (app *Assembly) Serve(ctx context.Context, httpListener, imapListener net.L
 		launch("seen", func() error { return app.Seen.Run(workers) })
 		launch("synchronization_events", func() error { return app.bridgeRounds(workers) })
 	}
-	var result error
-	select {
-	case <-ctx.Done():
-	case owner := <-finished:
-		app.Logs.Ring().Append(operationlog.Event{Level: "error", ErrorCode: "owner_stopped", Fields: map[string]string{"component": owner}})
-		result = ErrServe
-	}
-	// Stop scheduled work first. In-flight HTTP mutations retain their own
-	// contexts through the graceful drain and can persist a final verdict.
-	stop()
-	app.ready.Store(false)
-	requests.stop()
+}
+
+// drainOwners gracefully shuts HTTP admission and joins every owner within
+// the shutdown budget; on budget exhaustion it still waits for the join so
+// no live owner is returned to Run's deferred resource release.
+func (app *Assembly) drainOwners(server *http.Server, requests *requestDrain, group *sync.WaitGroup, result error) error {
 	drain, cancel := context.WithTimeout(context.Background(), app.budgets.Shutdown)
 	defer cancel()
 	joined := make(chan struct{})

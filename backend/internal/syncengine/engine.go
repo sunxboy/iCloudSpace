@@ -16,12 +16,35 @@ import (
 	"icloudspace/internal/sourceguard"
 )
 
+// staleRoundSource reports whether the admitted round source no longer
+// matches the current source facts.
+func staleRoundSource(actual rounds.Source, in rounds.StepInput) bool {
+	return actual.Scope != in.Source.Scope || !actual.Enabled ||
+		actual.HasDirectory != in.Source.HasDirectory || actual.RestInterval != in.Source.RestInterval
+}
+
+// staleMetadata reports whether account metadata no longer matches the
+// admitted scope (including directory presence vs account kind).
+func staleMetadata(metadata accounts.Metadata, actual rounds.Source, in rounds.StepInput) bool {
+	return !metadata.Enabled || metadata.ID != in.Source.Scope.SourceID ||
+		metadata.Revision != in.Source.Scope.Revision || metadata.SourceGeneration != in.Source.Scope.Generation ||
+		metadata.CredentialGeneration != in.Source.Scope.CredentialGeneration ||
+		actual.HasDirectory != (metadata.Kind != accounts.Custom)
+}
+
+// validSettings reports whether resolved settings match the admitted
+// configuration revision and carry a usable mailbox/profile.
+func validSettings(settings Settings, in rounds.StepInput) bool {
+	return settings.Revision == in.Source.Scope.ConfigurationRevision && settings.Mailbox != "" &&
+		len(settings.Mailbox) <= 1024 && strings.IndexFunc(settings.Mailbox, unicode.IsControl) < 0 &&
+		(settings.DirectoryProfile == "mailbox" || settings.DirectoryProfile == "api_key_only")
+}
 func (e *Executor) current(ctx context.Context, in rounds.StepInput) (accounts.Metadata, Settings, error) {
 	actual, err := e.config.Rounds.CurrentSource(ctx, in.Source.Scope.SourceID)
 	if err != nil {
 		return accounts.Metadata{}, Settings{}, err
 	}
-	if actual.Scope != in.Source.Scope || !actual.Enabled || actual.HasDirectory != in.Source.HasDirectory || actual.RestInterval != in.Source.RestInterval {
+	if staleRoundSource(actual, in) {
 		return accounts.Metadata{}, Settings{}, rounds.ErrStale
 	}
 	var writes bool
@@ -39,14 +62,14 @@ func (e *Executor) current(ctx context.Context, in rounds.StepInput) (accounts.M
 	if err != nil {
 		return metadata, Settings{}, err
 	}
-	if !metadata.Enabled || metadata.ID != in.Source.Scope.SourceID || metadata.Revision != in.Source.Scope.Revision || metadata.SourceGeneration != in.Source.Scope.Generation || metadata.CredentialGeneration != in.Source.Scope.CredentialGeneration || actual.HasDirectory != (metadata.Kind != accounts.Custom) {
+	if staleMetadata(metadata, actual, in) {
 		return metadata, Settings{}, rounds.ErrStale
 	}
 	settings, err := e.config.Options(ctx, actual)
 	if err != nil {
 		return metadata, settings, err
 	}
-	if settings.Revision != in.Source.Scope.ConfigurationRevision || settings.Mailbox == "" || len(settings.Mailbox) > 1024 || strings.IndexFunc(settings.Mailbox, unicode.IsControl) >= 0 || settings.DirectoryProfile != "mailbox" && settings.DirectoryProfile != "api_key_only" {
+	if !validSettings(settings, in) {
 		return metadata, settings, rounds.ErrStale
 	}
 	return metadata, settings, nil
@@ -85,32 +108,48 @@ func (e *Executor) directory(ctx context.Context, in rounds.StepInput, metadata 
 	}
 	return rounds.StepResult{State: rounds.StepComplete}, nil
 }
+
+// classifiedFailure builds the StepResult half of failed() for callers
+// that return the original error themselves.
+func classifiedFailure(code string, retryable, uncertain bool) rounds.StepResult {
+	result, _ := failed(nil, code, retryable, uncertain)
+	return result
+}
+
+// knownProviderFailure classifies the sentinel provider/intake errors,
+// reporting whether err matched one of them.
+func knownProviderFailure(err error, phase string, uncertain bool) (rounds.StepResult, bool) {
+	if errors.Is(err, providersession.ErrLoginRequired) {
+		return classifiedFailure("login_required", false, uncertain), true
+	}
+	if errors.Is(err, providersession.ErrBinding) {
+		return classifiedFailure("session_binding", false, uncertain), true
+	}
+	if errors.Is(err, providersession.ErrReadOnly) || errors.Is(err, addresses.ErrReadOnly) {
+		return classifiedFailure("read_only", false, uncertain), true
+	}
+	if errors.Is(err, providersession.ErrStale) || errors.Is(err, rounds.ErrStale) {
+		return classifiedFailure("source_changed", false, uncertain), true
+	}
+	if errors.Is(err, ErrBackfillUnknown) {
+		return classifiedFailure("backfill_prepare_unknown", false, true), true
+	}
+	if errors.Is(err, intake.ErrTimestampRange) {
+		return classifiedFailure(phase+"_timestamp_range", false, false), true
+	}
+	if errors.Is(err, intake.ErrUIDExhausted) {
+		return classifiedFailure(phase+"_uid_exhausted", false, false), true
+	}
+	if errors.Is(err, intake.ErrSourceChanged) {
+		return classifiedFailure(phase+"_source_bytes_changed", false, false), true
+	}
+	return rounds.StepResult{}, false
+}
 func providerFailure(err error, phase string) (rounds.StepResult, error) {
 	var persistence *providersession.PersistenceError
 	uncertain := errors.As(err, &persistence)
-	if errors.Is(err, providersession.ErrLoginRequired) {
-		return failed(err, "login_required", false, uncertain)
-	}
-	if errors.Is(err, providersession.ErrBinding) {
-		return failed(err, "session_binding", false, uncertain)
-	}
-	if errors.Is(err, providersession.ErrReadOnly) || errors.Is(err, addresses.ErrReadOnly) {
-		return failed(err, "read_only", false, uncertain)
-	}
-	if errors.Is(err, providersession.ErrStale) || errors.Is(err, rounds.ErrStale) {
-		return failed(err, "source_changed", false, uncertain)
-	}
-	if errors.Is(err, ErrBackfillUnknown) {
-		return failed(err, "backfill_prepare_unknown", false, true)
-	}
-	if errors.Is(err, intake.ErrTimestampRange) {
-		return failed(err, phase+"_timestamp_range", false, false)
-	}
-	if errors.Is(err, intake.ErrUIDExhausted) {
-		return failed(err, phase+"_uid_exhausted", false, false)
-	}
-	if errors.Is(err, intake.ErrSourceChanged) {
-		return failed(err, phase+"_source_bytes_changed", false, false)
+	if result, ok := knownProviderFailure(err, phase, uncertain); ok {
+		return result, err
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return failed(err, phase+"_cancelled", false, false)

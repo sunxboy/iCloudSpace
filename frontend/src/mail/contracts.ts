@@ -129,6 +129,10 @@ export function decodeMailCodes(value: unknown): MailCode[] {
   return value.map(item => { const data = mailObject(item), code = mailText(data.code); if (!/^[0-9]{6}$/.test(code)) throw new ContractError('mail_code')
     return { code, entry_id: decodeIdentifier(data.entry_id), uid: mailUID(data.uid), received_at: mailInstant(data.received_at) } })
 }
+function mailPageOrdered(previous: MailMetadata, item: MailMetadata): boolean {
+  const before = mailInstantNS(previous.visible_at!), at = mailInstantNS(item.visible_at!)
+  return at < before || at === before && BigInt(item.entry_id!) < BigInt(previous.entry_id!)
+}
 export function decodeMailPage(value: unknown): MailPage {
   const data = mailObject(value), more = mailBoolean(data.more), next_time = optionalInstant(data.next_time), next_id = optionalID(data.next_id)
   if (!Array.isArray(data.items) || (next_time !== null) !== more || (next_id !== null) !== more) throw new ContractError('mail_page')
@@ -136,8 +140,7 @@ export function decodeMailPage(value: unknown): MailPage {
   const seen = new Set<string>(); let previous: MailMetadata | undefined
   for (const item of items) {
     if (item.entry_id === null || item.visible_at === null || seen.has(item.entry_id)) throw new ContractError('mail_page_entry')
-    if (previous && (mailInstantNS(item.visible_at) > mailInstantNS(previous.visible_at!) ||
-      mailInstantNS(item.visible_at) === mailInstantNS(previous.visible_at!) && BigInt(item.entry_id) >= BigInt(previous.entry_id!))) throw new ContractError('mail_page_order')
+    if (previous && !mailPageOrdered(previous, item)) throw new ContractError('mail_page_order')
     seen.add(item.entry_id); previous = item
   }
   if (more && (previous === undefined || next_id !== previous.entry_id || mailInstantNS(next_time!) !== mailInstantNS(previous.visible_at!))) throw new ContractError('mail_page_cursor')
@@ -187,50 +190,71 @@ export function mailInput<T>(read: () => T): T {
   try { return read() } catch { throw new RequestConfigurationError('invalid_mail_input', { outcome: 'not_sent' }) }
 }
 
+function downloadMediaType(response: Response, kind: 'raw' | 'attachment'): string {
+  const media_type = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
+  if (!media_type || !/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(media_type) || kind === 'raw' && media_type !== 'message/rfc822') throw new Error()
+  return media_type
+}
+/** Exact Content-Range proof against the requested range (explicit,
+ * open-ended or suffix); a 200 must carry no Content-Range at all. */
+function downloadRange(response: Response, byte_size: string | null, requestedRange?: string): MailDownload['range'] {
+  const rangeHeader = response.headers.get('Content-Range')
+  if (response.status !== 206) {
+    if (rangeHeader !== null) throw new Error()
+    return null
+  }
+  const match = /^bytes (0|[1-9][0-9]*)-(0|[1-9][0-9]*)\/(0|[1-9][0-9]*)$/.exec(rangeHeader ?? '')
+  if (!match) throw new Error()
+  const range = { start: mailCount(match[1]), end: mailCount(match[2]), total: mailCount(match[3]) }
+  if (BigInt(range.end) < BigInt(range.start) || BigInt(range.end) >= BigInt(range.total) || byte_size !== null && BigInt(byte_size) !== BigInt(range.end)-BigInt(range.start)+1n) throw new Error()
+  const bounds = requestedRangeBounds(requestedRange!, BigInt(range.total))
+  if (BigInt(range.start) !== bounds.start || BigInt(range.end) !== bounds.end) throw new Error()
+  return range
+}
+function requestedRangeBounds(requestedRange: string, total: bigint): { start: bigint; end: bigint } {
+  const requested = /^bytes=(\d*)-(\d*)$/.exec(requestedRange)!
+  const last = total - 1n
+  const start = requested[1] ? BigInt(requested[1]) : total > BigInt(requested[2]) ? total - BigInt(requested[2]) : 0n
+  const end = requested[1] && requested[2] && BigInt(requested[2]) < last ? BigInt(requested[2]) : last
+  return { start, end }
+}
+/** Byte-counting pass-through: over/under-run against the proven length
+ * errors the stream; cancellation never opens a replacement request. */
+function countedDownloadStream(reader: ReadableStreamDefaultReader<Uint8Array>, expectedBytes: bigint | null, context: RequestContext, signal?: AbortSignal): ReadableStream<Uint8Array> {
+  let ended = false, bytes = 0n
+  const release = () => { if (!ended) { ended = true; reader.releaseLock() } }
+  return new ReadableStream<Uint8Array>({
+    pull: async controller => {
+      try {
+        const chunk = await reader.read()
+        if (chunk.done) {
+          release()
+          if (expectedBytes !== null && bytes !== expectedBytes) throw new Error()
+          controller.close()
+        } else {
+          bytes += BigInt(chunk.value.byteLength)
+          if (expectedBytes !== null && bytes > expectedBytes) throw new Error()
+          controller.enqueue(chunk.value)
+        }
+      } catch {
+        try { await reader.cancel() } catch { /* Never retry a failed stream. */ }
+        release(); controller.error(new TransportError(signal?.aborted ? 'aborted' : 'body_read', context))
+      }
+    },
+    cancel: async () => { try { await reader.cancel() } catch { /* Caller cancellation keeps one request. */ } finally { release() } },
+  })
+}
+
 /** Verifies response metadata before handing one stream to the caller. Stream
  * errors retain only safe protocol context; cancellation never opens a new FD. */
 export async function mailDownload(response: Response, kind: 'raw' | 'attachment', context: RequestContext, signal?: AbortSignal, requestedRange?: string): Promise<MailDownload> {
   try {
     if (response.status !== 200 && response.status !== 206 || !response.body || response.status === 206 && (kind !== 'raw' || !requestedRange)) throw new Error()
-    const media_type = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
-    if (!media_type || !/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(media_type) || kind === 'raw' && media_type !== 'message/rfc822') throw new Error()
+    const media_type = downloadMediaType(response, kind)
     const declared = response.headers.get('Content-Length'), byte_size = declared === null ? null : mailCount(declared)
-    let range: MailDownload['range'] = null
-    const rangeHeader = response.headers.get('Content-Range')
-    if (response.status === 206) {
-      const match = /^bytes (0|[1-9][0-9]*)-(0|[1-9][0-9]*)\/(0|[1-9][0-9]*)$/.exec(rangeHeader ?? '')
-      if (!match) throw new Error()
-      range = { start: mailCount(match[1]), end: mailCount(match[2]), total: mailCount(match[3]) }
-      if (BigInt(range.end) < BigInt(range.start) || BigInt(range.end) >= BigInt(range.total) || byte_size !== null && BigInt(byte_size) !== BigInt(range.end)-BigInt(range.start)+1n) throw new Error()
-      const requested = /^bytes=(\d*)-(\d*)$/.exec(requestedRange!)!
-      const last = BigInt(range.total)-1n
-      const start = requested[1] ? BigInt(requested[1]) : BigInt(range.total)>BigInt(requested[2]) ? BigInt(range.total)-BigInt(requested[2]) : 0n
-      const end = requested[1] && requested[2] && BigInt(requested[2])<last ? BigInt(requested[2]) : last
-      if (BigInt(range.start) !== start || BigInt(range.end) !== end) throw new Error()
-    } else if (rangeHeader !== null) throw new Error()
+    const range = downloadRange(response, byte_size, requestedRange)
     const expectedBytes = byte_size !== null ? BigInt(byte_size) : range ? BigInt(range.end)-BigInt(range.start)+1n : null
-    const reader = response.body.getReader(); let ended = false, bytes = 0n
-    const release = () => { if (!ended) { ended = true; reader.releaseLock() } }
-    const stream = new ReadableStream<Uint8Array>({
-      pull: async controller => {
-        try {
-          const chunk = await reader.read()
-          if (chunk.done) {
-            release()
-            if (expectedBytes !== null && bytes !== expectedBytes) throw new Error()
-            controller.close()
-          } else {
-            bytes += BigInt(chunk.value.byteLength)
-            if (expectedBytes !== null && bytes > expectedBytes) throw new Error()
-            controller.enqueue(chunk.value)
-          }
-        } catch {
-          try { await reader.cancel() } catch { /* Never retry a failed stream. */ }
-          release(); controller.error(new TransportError(signal?.aborted ? 'aborted' : 'body_read', context))
-        }
-      },
-      cancel: async () => { try { await reader.cancel() } catch { /* Caller cancellation keeps one request. */ } finally { release() } },
-    })
+    const stream = countedDownloadStream(response.body.getReader(), expectedBytes, context, signal)
     return { stream, status: response.status, media_type, byte_size, range, meta: context.requestId ? { request_id: context.requestId } : {} }
   } catch {
     try { await response.body?.cancel() } catch { /* Drop invalid wire data. */ }

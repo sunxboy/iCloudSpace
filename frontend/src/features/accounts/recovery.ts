@@ -50,7 +50,9 @@ export function appleVerificationAction(result: ProviderAuthResult | null, facto
   const next = result.next_action
   if (!next && result.receipt?.action && !['load_challenge','send_device_code','send_sms','verify_device_code','verify_sms'].includes(result.receipt.action)) return ''
   if (next && next !== 'verify_device_code' && next !== 'verify_sms') return next
-  const options = result.options
+  return verificationOptionsAction(result.options, factor)
+}
+function verificationOptionsAction(options: ProviderAuthResult['options'], factor: 'device' | 'sms'): ProviderAction {
   if (options?.sms && options.phones.length && (factor === 'sms' || !options.trusted_device)) return 'verify_sms'
   if (options?.trusted_device) return 'verify_device_code'
   if (options?.security_keys.length) return 'verify_security_key'
@@ -82,6 +84,13 @@ export function appleReceiptMessage(result: ProviderAuthResult, label: string): 
     if (result.state === 'failed') return 'Apple 登录未完成，请核对主号状态。'
     return ''
   }
+  return appleReceiptFailureMessage(result, label)
+}
+
+/** Rejection-cause copy, in priority order, for a settled receipt that
+ * was neither accepted nor a successful device dispatch. */
+function appleReceiptFailureMessage(result: ProviderAuthResult, label: string): string {
+  const r = result.receipt!
   if (r.outcome === 'not_sent') return label + '请求尚未发出，请核对当前步骤。'
   if (r.provider_code === 'PRINCIPAL_MISMATCH') return '会话交换返回的账户身份与当前主号不匹配，登录未完成。请核对 Apple 登录账户。'
   if (r.error_code === 'rate_limited' || r.http_status === 429) return 'Apple 暂时限制了请求次数，请稍后再试。'

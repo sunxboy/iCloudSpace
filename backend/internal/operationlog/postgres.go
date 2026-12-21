@@ -82,7 +82,7 @@ func (s *Service) Runtime(ctx context.Context, stream string, filter Filter, cur
 		var raw Event
 		var id int64
 		var source sql.NullInt64
-		if err = rows.Scan(&id, &raw.OccurredAt, &raw.Level, &source, &raw.RoundKey, &raw.Attempt, &raw.Phase, &raw.Outcome, &raw.ErrorCode); err != nil {
+		if err := rows.Scan(&id, &raw.OccurredAt, &raw.Level, &source, &raw.RoundKey, &raw.Attempt, &raw.Phase, &raw.Outcome, &raw.ErrorCode); err != nil {
 			rows.Close()
 			return page, ErrStorage
 		}
@@ -107,10 +107,23 @@ func (s *Service) Runtime(ctx context.Context, stream string, filter Filter, cur
 	return page, nil
 }
 
+// tokenField reports whether value is a non-empty identifier token
+// within the given bound (exactly what cleanRecord would retain).
+func tokenField(value string, maximum int) bool {
+	return value != "" && token(value, maximum) == value
+}
+func validAuditRecord(record Record) bool {
+	return record.OccurredAt > 0 && validActor(record.ActorKind) && validOutcome(record.Outcome) &&
+		tokenField(record.ActorRef, 128) && tokenField(record.Action, 80) &&
+		tokenField(record.ResourceKind, 80) && tokenField(record.ResourceRef, 128) &&
+		(record.SourceID == nil || *record.SourceID >= 1) &&
+		(record.CorrelationKey == "" || token(record.CorrelationKey, 128) == record.CorrelationKey)
+}
+
 // RecordAuditTx participates in a caller-owned local transaction. It neither
 // commits nor retries, and must not be used to reinterpret an external result.
 func RecordAuditTx(ctx context.Context, tx *sql.Tx, record Record) error {
-	if tx == nil || record.OccurredAt <= 0 || !validActor(record.ActorKind) || !validOutcome(record.Outcome) || token(record.ActorRef, 128) != record.ActorRef || record.ActorRef == "" || token(record.Action, 80) != record.Action || record.Action == "" || token(record.ResourceKind, 80) != record.ResourceKind || record.ResourceKind == "" || token(record.ResourceRef, 128) != record.ResourceRef || record.ResourceRef == "" || record.SourceID != nil && *record.SourceID < 1 || record.CorrelationKey != "" && token(record.CorrelationKey, 128) != record.CorrelationKey {
+	if tx == nil || !validAuditRecord(record) {
 		return ErrInvalid
 	}
 	r := cleanRecord(record)
@@ -124,9 +137,46 @@ func RecordAuditTx(ctx context.Context, tx *sql.Tx, record Record) error {
 	return nil
 }
 
+func validAuditQuery(filter AuditFilter, page Page) bool {
+	return validText(filter.Query, 200) &&
+		(filter.SourceID == nil || *filter.SourceID >= 1) &&
+		(filter.Action == "" || token(filter.Action, 80) == filter.Action) &&
+		(filter.Outcome == "" || validOutcome(filter.Outcome)) &&
+		page.Limit >= 1 && page.Limit <= 100 && page.Offset >= 0 &&
+		page.Offset <= math.MaxInt64-int64(page.Limit)
+}
+
+// appendAuditRows scans one page of audit rows into result. It closes
+// rows in all paths; a scan or iteration failure is ErrStorage.
+func appendAuditRows(rows *sql.Rows, result *AuditPage) error {
+	for rows.Next() {
+		var id int64
+		var raw Record
+		var source sql.NullInt64
+		var detail string
+		if err := rows.Scan(&id, &raw.OccurredAt, &raw.ActorKind, &raw.ActorRef, &raw.Action, &raw.ResourceKind, &raw.ResourceRef, &raw.Outcome, &source, &raw.CorrelationKey, &raw.Origin, &detail); err != nil {
+			rows.Close()
+			return ErrStorage
+		}
+		if source.Valid {
+			raw.SourceID = &source.Int64
+		}
+		if len(detail) <= 8192 {
+			_ = json.Unmarshal([]byte(detail), &raw.Fields)
+		}
+		result.Items = append(result.Items, presentAudit(id, raw))
+	}
+	err := rows.Err()
+	rows.Close()
+	if err != nil {
+		return ErrStorage
+	}
+	return nil
+}
+
 func (s *Service) Audits(ctx context.Context, filter AuditFilter, page Page) (AuditPage, error) {
 	result := AuditPage{Items: []Audit{}}
-	if !validText(filter.Query, 200) || filter.SourceID != nil && *filter.SourceID < 1 || filter.Action != "" && token(filter.Action, 80) != filter.Action || filter.Outcome != "" && !validOutcome(filter.Outcome) || page.Limit < 1 || page.Limit > 100 || page.Offset < 0 || page.Offset > math.MaxInt64-int64(page.Limit) {
+	if !validAuditQuery(filter, page) {
 		return result, ErrInvalid
 	}
 	tx, err := s.read(ctx)
@@ -144,27 +194,8 @@ func (s *Service) Audits(ctx context.Context, filter AuditFilter, page Page) (Au
 	if err != nil {
 		return result, ErrStorage
 	}
-	for rows.Next() {
-		var id int64
-		var raw Record
-		var source sql.NullInt64
-		var detail string
-		if err = rows.Scan(&id, &raw.OccurredAt, &raw.ActorKind, &raw.ActorRef, &raw.Action, &raw.ResourceKind, &raw.ResourceRef, &raw.Outcome, &source, &raw.CorrelationKey, &raw.Origin, &detail); err != nil {
-			rows.Close()
-			return result, ErrStorage
-		}
-		if source.Valid {
-			raw.SourceID = &source.Int64
-		}
-		if len(detail) <= 8192 {
-			_ = json.Unmarshal([]byte(detail), &raw.Fields)
-		}
-		result.Items = append(result.Items, presentAudit(id, raw))
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return result, ErrStorage
+	if err = appendAuditRows(rows, &result); err != nil {
+		return result, err
 	}
 	if err = tx.Commit(); err != nil {
 		return result, ErrStorage

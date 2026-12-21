@@ -85,34 +85,7 @@ func (a *ManagementHME) result(w http.ResponseWriter, r *http.Request, op addres
 	}
 	view := hmeOperationView{Operation: presentAddressOperation(op), CandidateAddress: op.CandidateAddress}
 	if err != nil || op.State == "failed" || op.ErrorCode == "forwarding_initialization_unknown" {
-		view.Warning = &Problem{Kind: "provider", Code: "HME_OPERATION_UNSETTLED", Message: "The original operation remains recorded. Query it before making another change.", Outcome: Unknown, SubmissionKey: op.Key, Resource: addressReference(valueID(op.AddressID))}
-		if op.State == "failed" {
-			view.Warning.Code = "HME_OPERATION_REJECTED"
-			view.Warning.Message = "The provider explicitly rejected this operation. Its original result remains recorded."
-			view.Warning.Outcome = Rejected
-		}
-		if op.State == "failed" {
-			switch op.ErrorCode {
-			case "forwarding_target_unverified", "forwarding_preflight_failed", "source_changed":
-				view.Warning.Code = "HME_CREATION_NOT_STARTED"
-				view.Warning.Message = "Creation stopped before any address generation or reservation. Check the forwarding destination and source state."
-				view.Warning.Outcome = NotSent
-			case "forwarding_initialized_retry_explicit":
-				view.Warning.Code = "HME_FORWARDING_INITIALIZED"
-				view.Warning.Message = "Forwarding initialization is confirmed. No address was generated; a new explicit creation request is required."
-				view.Warning.Outcome = NotSent
-			}
-			if view.Warning.Outcome == NotSent {
-				switch {
-				case errors.Is(err, providersession.ErrLoginRequired):
-					view.Warning.Code = "HME_LOGIN_REQUIRED"
-					view.Warning.Message = "Authenticate the provider before making a new explicit creation request."
-				case errors.Is(err, providersession.ErrReadOnly), errors.Is(err, addresses.ErrReadOnly):
-					view.Warning.Code = "INSTALLATION_READ_ONLY"
-					view.Warning.Message = "The installation is currently read-only. No address creation was attempted."
-				}
-			}
-		}
+		view.Warning = hmeWarning(op, err)
 		var remote *apple.Error
 		if errors.As(err, &remote) {
 			wait := int64(0)
@@ -127,6 +100,40 @@ func (a *ManagementHME) result(w http.ResponseWriter, r *http.Request, op addres
 		status = http.StatusOK
 	}
 	WriteResult(w, status, currentMeta(w), view)
+}
+
+// hmeWarning classifies an unsettled operation without ever implying a
+// retry: unknown stays unknown, explicit provider rejection stays rejected,
+// and pre-creation stops stay not_sent.
+func hmeWarning(op addresses.Operation, err error) *Problem {
+	warning := &Problem{Kind: "provider", Code: "HME_OPERATION_UNSETTLED", Message: "The original operation remains recorded. Query it before making another change.", Outcome: Unknown, SubmissionKey: op.Key, Resource: addressReference(valueID(op.AddressID))}
+	if op.State != "failed" {
+		return warning
+	}
+	warning.Code = "HME_OPERATION_REJECTED"
+	warning.Message = "The provider explicitly rejected this operation. Its original result remains recorded."
+	warning.Outcome = Rejected
+	switch op.ErrorCode {
+	case "forwarding_target_unverified", "forwarding_preflight_failed", "source_changed":
+		warning.Code = "HME_CREATION_NOT_STARTED"
+		warning.Message = "Creation stopped before any address generation or reservation. Check the forwarding destination and source state."
+		warning.Outcome = NotSent
+	case "forwarding_initialized_retry_explicit":
+		warning.Code = "HME_FORWARDING_INITIALIZED"
+		warning.Message = "Forwarding initialization is confirmed. No address was generated; a new explicit creation request is required."
+		warning.Outcome = NotSent
+	}
+	if warning.Outcome == NotSent {
+		switch {
+		case errors.Is(err, providersession.ErrLoginRequired):
+			warning.Code = "HME_LOGIN_REQUIRED"
+			warning.Message = "Authenticate the provider before making a new explicit creation request."
+		case errors.Is(err, providersession.ErrReadOnly), errors.Is(err, addresses.ErrReadOnly):
+			warning.Code = "INSTALLATION_READ_ONLY"
+			warning.Message = "The installation is currently read-only. No address creation was attempted."
+		}
+	}
+	return warning
 }
 
 func valueID(value *int64) int64 {
@@ -301,22 +308,28 @@ func (a *ManagementHME) reconcile(w http.ResponseWriter, r *http.Request) {
 // This endpoint has not submitted a directory import when its provider read
 // fails. Uncertain database commits use the separate address error path.
 func writeDirectoryReadError(w http.ResponseWriter, r *http.Request, err error) {
-	status := http.StatusBadGateway
-	problem := Problem{Kind: "provider", Code: "HME_DIRECTORY_READ_FAILED", Message: "The Apple directory could not be read. No addresses were reconciled.", Outcome: NotSent}
+	status, code, message := directoryReadFailure(err)
+	problem := Problem{Kind: "provider", Code: code, Message: message, Outcome: NotSent}
+	WriteProblem(w, status, currentMeta(w), problem)
+}
+
+// directoryReadFailure maps a directory-read failure to its wire status and
+// code; every outcome is not_sent because no reconciliation was attempted.
+func directoryReadFailure(err error) (int, string, string) {
 	var remote *apple.Error
 	var persist *providersession.PersistenceError
 	errors.As(err, &remote)
 	switch {
 	case errors.As(err, &persist):
-		status, problem.Code, problem.Message = http.StatusServiceUnavailable, "HME_DIRECTORY_SESSION_CHECKPOINT", "The provider session checkpoint could not be confirmed. No addresses were reconciled."
+		return http.StatusServiceUnavailable, "HME_DIRECTORY_SESSION_CHECKPOINT", "The provider session checkpoint could not be confirmed. No addresses were reconciled."
 	case errors.Is(err, providersession.ErrLoginRequired) || remote != nil && (remote.Kind == apple.AuthenticationRequired || remote.Kind == apple.SecondFactorRequired):
-		status, problem.Code, problem.Message = http.StatusConflict, "HME_LOGIN_REQUIRED", "Sign in to Apple to read the directory."
+		return http.StatusConflict, "HME_LOGIN_REQUIRED", "Sign in to Apple to read the directory."
 	case errors.Is(err, context.DeadlineExceeded) || remote != nil && remote.Kind == apple.Timeout:
-		status, problem.Code, problem.Message = http.StatusGatewayTimeout, "HME_DIRECTORY_READ_TIMEOUT", "The Apple directory read timed out before reconciliation."
+		return http.StatusGatewayTimeout, "HME_DIRECTORY_READ_TIMEOUT", "The Apple directory read timed out before reconciliation."
 	case remote != nil && remote.Kind == apple.RateLimited:
-		status, problem.Code, problem.Message = http.StatusTooManyRequests, "HME_DIRECTORY_RATE_LIMITED", "Apple rate-limited the directory read before reconciliation."
+		return http.StatusTooManyRequests, "HME_DIRECTORY_RATE_LIMITED", "Apple rate-limited the directory read before reconciliation."
 	case errors.Is(err, addresses.ErrDirectory) || remote != nil && (remote.Kind == apple.ResponseBudget || remote.Kind == apple.MalformedResponse):
-		problem.Code, problem.Message = "DIRECTORY_INCOMPLETE", "The returned Apple directory could not be verified. No addresses were reconciled."
+		return http.StatusBadGateway, "DIRECTORY_INCOMPLETE", "The returned Apple directory could not be verified. No addresses were reconciled."
 	}
-	WriteProblem(w, status, currentMeta(w), problem)
+	return http.StatusBadGateway, "HME_DIRECTORY_READ_FAILED", "The Apple directory could not be read. No addresses were reconciled."
 }

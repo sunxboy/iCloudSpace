@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"icloudspace/internal/operationlog"
+	"icloudspace/internal/sourceguard"
 )
 
 func (s *Service) Create(ctx context.Context, input CreateInput) (Metadata, error) {
@@ -91,28 +92,17 @@ func (s *Service) Patch(ctx context.Context, id, expectedRevision int64, patch P
 	if err != nil {
 		return Change{}, err
 	}
-	principalChanged := !samePrincipal(previous.Apple, input.Apple)
-	identityChanged := input.Kind != previous.Kind || input.AddressNamespace != previous.AddressNamespace ||
-		input.AddressSuffix != previous.AddressSuffix || principalChanged
-	sourceChanged := identityChanged || input.Endpoint != previous.Endpoint
-	credentialChanged := credentials != input.Credentials
+	principalChanged, identityChanged, sourceChanged, credentialChanged := patchChangeKind(previous, input, credentials)
 	result := Change{Source: previous, SourceChanged: sourceChanged, CredentialsChanged: credentialChanged,
 		PreviousSourceGeneration: previous.SourceGeneration}
 	if sourceChanged && !patch.RequireSourceChange {
 		return Change{}, ErrSourceChangeRequired
 	}
-	var scope SourceChangeScope
-	if sourceChanged {
-		if s.sourceFence.Begin == nil {
-			return Change{}, ErrSourceChangeFence
-		}
-		scope, err = s.sourceFence.Begin(ctx, lease)
-		if err != nil {
-			return Change{}, err
-		}
-		if scope == nil {
-			return Change{}, ErrSourceChangeFence
-		}
+	scope, err := s.beginPatchSourceChange(ctx, lease, sourceChanged)
+	if err != nil {
+		return Change{}, err
+	}
+	if scope != nil {
 		defer scope.Close()
 	}
 	tx, err := s.beginWrite(ctx)
@@ -120,44 +110,15 @@ func (s *Service) Patch(ctx context.Context, id, expectedRevision int64, patch P
 		return Change{}, err
 	}
 	defer tx.Rollback()
-	locked, _, err := scanSource(tx.QueryRowContext(ctx,
-		`SELECT `+metadataColumns+sourceJoin+`WHERE s.id=$1 FOR UPDATE OF s`, id), false)
-	if err != nil {
-		return Change{}, classify(err)
-	}
-	if locked.Revision != expectedRevision || locked.SourceGeneration != previous.SourceGeneration || locked.CredentialGeneration != previous.CredentialGeneration {
-		return Change{}, ErrConflict
-	}
-	if identityChanged {
-		var hasAddresses bool
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM space.private_addresses WHERE source_id=$1)`, id).Scan(&hasAddresses); err != nil {
-			return Change{}, err
-		}
-		if hasAddresses {
-			return Change{}, ErrIdentityLocked
-		}
+	if err = checkPatchLocked(ctx, tx, id, expectedRevision, previous, identityChanged); err != nil {
+		return Change{}, err
 	}
 	if !sourceChanged && !credentialChanged && previous.DisplayName == input.DisplayName && previous.Enabled == input.Enabled {
 		return result, nil
 	}
-	next := previous
-	next.Kind, next.DisplayName, next.AddressNamespace = input.Kind, input.DisplayName, input.AddressNamespace
-	next.Endpoint, next.AddressSuffix, next.Enabled = input.Endpoint, input.AddressSuffix, input.Enabled
-	if next.Revision, err = nextRevision(previous.Revision); err != nil {
+	next, err := s.nextPatchMetadata(previous, input, sourceChanged, credentialChanged)
+	if err != nil {
 		return Change{}, err
-	}
-	if next.UpdatedAt, err = nextInstant(s.clock(), previous.UpdatedAt); err != nil {
-		return Change{}, err
-	}
-	if sourceChanged {
-		if next.SourceGeneration, err = nextRevision(previous.SourceGeneration); err != nil {
-			return Change{}, err
-		}
-	}
-	if credentialChanged {
-		if next.CredentialGeneration, err = nextRevision(previous.CredentialGeneration); err != nil {
-			return Change{}, err
-		}
 	}
 	if principalChanged {
 		if err = changePrincipal(ctx, tx, &next, input.Apple); err != nil {
@@ -168,6 +129,103 @@ func (s *Service) Patch(ctx context.Context, id, expectedRevision int64, patch P
 	if err != nil {
 		return Change{}, err
 	}
+	if err = applyPatchUpdate(ctx, tx, id, expectedRevision, next, envelope); err != nil {
+		return Change{}, err
+	}
+	result.Source = next
+	if err = auditAccountTx(ctx, tx, id, next.UpdatedAt, "account.updated"); err != nil {
+		return Change{}, err
+	}
+	if err = s.commitPatch(tx, scope, id); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+// patchChangeKind classifies a normalized patch against the previous source:
+// identity fields (kind/namespace/suffix/principal), endpoint, credentials.
+func patchChangeKind(previous Metadata, input CreateInput, credentials Credentials) (principalChanged, identityChanged, sourceChanged, credentialChanged bool) {
+	principalChanged = !samePrincipal(previous.Apple, input.Apple)
+	identityChanged = input.Kind != previous.Kind || input.AddressNamespace != previous.AddressNamespace ||
+		input.AddressSuffix != previous.AddressSuffix || principalChanged
+	sourceChanged = identityChanged || input.Endpoint != previous.Endpoint
+	credentialChanged = credentials != input.Credentials
+	return
+}
+
+// beginPatchSourceChange takes the source-change fence only for an actual
+// source replacement, before row locks (see Patch). An unfenced service
+// fails closed instead of replacing a source unguarded.
+func (s *Service) beginPatchSourceChange(ctx context.Context, lease *sourceguard.Lease, sourceChanged bool) (SourceChangeScope, error) {
+	if !sourceChanged {
+		return nil, nil
+	}
+	if s.sourceFence.Begin == nil {
+		return nil, ErrSourceChangeFence
+	}
+	scope, err := s.sourceFence.Begin(ctx, lease)
+	if err != nil {
+		return nil, err
+	}
+	if scope == nil {
+		return nil, ErrSourceChangeFence
+	}
+	return scope, nil
+}
+
+// checkPatchLocked re-reads the source under its row lock and proves the
+// revision/generations still match the pre-lock snapshot; an identity
+// change additionally requires that no addresses exist yet.
+func checkPatchLocked(ctx context.Context, tx *sql.Tx, id, expectedRevision int64, previous Metadata, identityChanged bool) error {
+	locked, _, err := scanSource(tx.QueryRowContext(ctx,
+		`SELECT `+metadataColumns+sourceJoin+`WHERE s.id=$1 FOR UPDATE OF s`, id), false)
+	if err != nil {
+		return classify(err)
+	}
+	if locked.Revision != expectedRevision || locked.SourceGeneration != previous.SourceGeneration || locked.CredentialGeneration != previous.CredentialGeneration {
+		return ErrConflict
+	}
+	if identityChanged {
+		var hasAddresses bool
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM space.private_addresses WHERE source_id=$1)`, id).Scan(&hasAddresses); err != nil {
+			return err
+		}
+		if hasAddresses {
+			return ErrIdentityLocked
+		}
+	}
+	return nil
+}
+
+// nextPatchMetadata advances revision/updated-at and, only for the relevant
+// change kind, the source and credential generations.
+func (s *Service) nextPatchMetadata(previous Metadata, input CreateInput, sourceChanged, credentialChanged bool) (Metadata, error) {
+	next := previous
+	next.Kind, next.DisplayName, next.AddressNamespace = input.Kind, input.DisplayName, input.AddressNamespace
+	next.Endpoint, next.AddressSuffix, next.Enabled = input.Endpoint, input.AddressSuffix, input.Enabled
+	var err error
+	if next.Revision, err = nextRevision(previous.Revision); err != nil {
+		return Metadata{}, err
+	}
+	if next.UpdatedAt, err = nextInstant(s.clock(), previous.UpdatedAt); err != nil {
+		return Metadata{}, err
+	}
+	if sourceChanged {
+		if next.SourceGeneration, err = nextRevision(previous.SourceGeneration); err != nil {
+			return Metadata{}, err
+		}
+	}
+	if credentialChanged {
+		if next.CredentialGeneration, err = nextRevision(previous.CredentialGeneration); err != nil {
+			return Metadata{}, err
+		}
+	}
+	return next, nil
+}
+
+// applyPatchUpdate is the revision-CAS source update; anything but exactly
+// one row is a conflict.
+func applyPatchUpdate(ctx context.Context, tx *sql.Tx, id, expectedRevision int64, next Metadata, envelope []byte) error {
 	updated, err := tx.ExecContext(ctx, `UPDATE space.mail_sources SET kind=$3,display_name=$4,address_namespace=$5,
 imap_host=$6,imap_port=$7,imap_username=$8,credentials_envelope=$9,address_suffix=$10,enabled=$11,
 revision=$12,source_generation=$13,credential_generation=$14,updated_at=$15 WHERE id=$1 AND revision=$2`,
@@ -175,20 +233,23 @@ revision=$12,source_generation=$13,credential_generation=$14,updated_at=$15 WHER
 		next.Endpoint.Host, next.Endpoint.Port, next.Endpoint.Username, envelope, next.AddressSuffix,
 		next.Enabled, next.Revision, next.SourceGeneration, next.CredentialGeneration, next.UpdatedAt)
 	if err != nil {
-		return Change{}, classify(err)
+		return classify(err)
 	}
 	count, err := updated.RowsAffected()
 	if err != nil {
-		return Change{}, err
+		return err
 	}
 	if count != 1 {
-		return Change{}, ErrConflict
+		return ErrConflict
 	}
-	result.Source = next
-	if err = auditAccountTx(ctx, tx, id, next.UpdatedAt, "account.updated"); err != nil {
-		return Change{}, err
-	}
-	if err = tx.Commit(); err != nil {
+	return nil
+}
+
+// commitPatch commits, preserving the unknown-acknowledgement protocol: a
+// fenced source change stays quarantined until a fresh lock proves the
+// original backend finished.
+func (s *Service) commitPatch(tx *sql.Tx, scope SourceChangeScope, id int64) error {
+	if err := tx.Commit(); err != nil {
 		if scope != nil {
 			scope.MarkUncertain()
 			s.uncertain.Store(id, true)
@@ -200,9 +261,9 @@ revision=$12,source_generation=$13,credential_generation=$14,updated_at=$15 WHER
 			}
 			cancel()
 		}
-		return result, ErrCommitUnknown
+		return ErrCommitUnknown
 	}
-	return result, nil
+	return nil
 }
 
 // SetEnabled uses the same source lock and revision CAS as every configuration

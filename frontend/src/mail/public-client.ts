@@ -220,10 +220,8 @@ interface MailSendOptions {
 interface MailJSONOptions<T> extends MailSendOptions { decode: (value: unknown) => T; key?: string }
 
 export interface InlineImageURL { url: string; documentSource?: string; revoke(): void }
-/** Resolves exactly one CID against complete inline raster descriptors. It does
- * not parse or rewrite HTML, follow URLs, or expose authenticated endpoint URLs. */
-export async function createInlineImageURL(cid: string, descriptors: readonly MailAttachment[], load: (part: string) => Promise<MailDownload>, maximumBytes = 10 << 20, options: { opaqueDocument?: boolean } = {}): Promise<InlineImageURL | null> {
-  const selected = mailInput(() => {
+function selectInlineImage(cid: string, descriptors: readonly MailAttachment[], maximumBytes: number): MailAttachment | null {
+  return mailInput(() => {
     if (typeof cid !== 'string' || !/^cid:/i.test(cid)) throw new ContractError('mail_cid')
     let key: string
     try { key = decodeURIComponent(cid.slice(4)) } catch { throw new ContractError('mail_cid') }
@@ -234,9 +232,8 @@ export async function createInlineImageURL(cid: string, descriptors: readonly Ma
     mailInteger(maximumBytes, 1, 100 << 20)
     return BigInt(parts[0].byte_size) > BigInt(maximumBytes) ? null : parts[0]
   })
-  if (!selected) return null
-  let downloaded: MailDownload
-  try { downloaded = await load(selected.part || 'root') } catch (error) { if (error instanceof ControlError) throw error; throw new TransportError('network') }
+}
+async function readInlineImageBytes(downloaded: MailDownload, selected: MailAttachment, maximumBytes: number): Promise<Uint8Array<ArrayBuffer>> {
   if (downloaded.status !== 200 || downloaded.media_type !== selected.media_type || downloaded.byte_size !== selected.byte_size) { await downloaded.stream.cancel(); throw new InvalidResponseError('inline_image_metadata') }
   const reader = downloaded.stream.getReader(), chunks: Uint8Array[] = []; let size = 0
   try {
@@ -245,19 +242,31 @@ export async function createInlineImageURL(cid: string, descriptors: readonly Ma
     if (BigInt(size) !== BigInt(selected.byte_size)) throw new InvalidResponseError('inline_image_size')
   } catch (error) { try { await reader.cancel() } catch { /* No replacement download. */ } if (error instanceof ControlError) throw error; throw new TransportError('body_read') } finally { reader.releaseLock() }
   const bytes = new Uint8Array(size); let offset = 0; for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length }
+  return bytes
+}
+function rasterMagicValid(bytes: Uint8Array, mediaType: string): boolean {
   const starts = (value: number[]) => value.every((byte, index) => bytes[index] === byte)
-  const valid = selected.media_type === 'image/png' ? starts([137,80,78,71,13,10,26,10]) : selected.media_type === 'image/jpeg' ? starts([255,216,255]) :
-    selected.media_type === 'image/gif' ? starts([71,73,70,56]) && (bytes[4] === 55 || bytes[4] === 57) && bytes[5] === 97 : starts([82,73,70,70]) && bytes[8] === 87 && bytes[9] === 69 && bytes[10] === 66 && bytes[11] === 80
-  if (!valid) throw new InvalidResponseError('inline_image_type')
+  return mediaType === 'image/png' ? starts([137,80,78,71,13,10,26,10]) : mediaType === 'image/jpeg' ? starts([255,216,255]) :
+    mediaType === 'image/gif' ? starts([71,73,70,56]) && (bytes[4] === 55 || bytes[4] === 57) && bytes[5] === 97 : starts([82,73,70,70]) && bytes[8] === 87 && bytes[9] === 69 && bytes[10] === 66 && bytes[11] === 80
+}
+function inlineDocumentSource(bytes: Uint8Array, mediaType: string): string {
+  const chunks: string[] = []
+  for (let offset = 0; offset < bytes.length; offset += 32768) chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 32768)))
+  return 'data:' + mediaType + ';base64,' + btoa(chunks.join(''))
+}
+/** Resolves exactly one CID against complete inline raster descriptors. It does
+ * not parse or rewrite HTML, follow URLs, or expose authenticated endpoint URLs. */
+export async function createInlineImageURL(cid: string, descriptors: readonly MailAttachment[], load: (part: string) => Promise<MailDownload>, maximumBytes = 10 << 20, options: { opaqueDocument?: boolean } = {}): Promise<InlineImageURL | null> {
+  const selected = selectInlineImage(cid, descriptors, maximumBytes)
+  if (!selected) return null
+  let downloaded: MailDownload
+  try { downloaded = await load(selected.part || 'root') } catch (error) { if (error instanceof ControlError) throw error; throw new TransportError('network') }
+  const bytes = await readInlineImageBytes(downloaded, selected, maximumBytes)
+  if (!rasterMagicValid(bytes, selected.media_type)) throw new InvalidResponseError('inline_image_type')
   // An opaque sandbox document has a different storage key and cannot rely
   // on its parent's blob URL. Only already verified raster bytes become an
   // inert data image there; script, SVG and network sources remain excluded.
-  let documentSource: string | undefined
-  if (options.opaqueDocument) {
-    const chunks: string[] = []
-    for (let offset = 0; offset < bytes.length; offset += 32768) chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 32768)))
-    documentSource = 'data:' + selected.media_type + ';base64,' + btoa(chunks.join(''))
-  }
+  const documentSource = options.opaqueDocument ? inlineDocumentSource(bytes, selected.media_type) : undefined
   const url = URL.createObjectURL(new Blob([bytes], { type: selected.media_type })); let revoked = false
   return { url, documentSource, revoke() { if (!revoked) { revoked = true; URL.revokeObjectURL(url) } } }
 }

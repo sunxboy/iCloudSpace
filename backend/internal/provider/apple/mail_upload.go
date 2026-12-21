@@ -56,14 +56,10 @@ func (c *Client) validPartURL(raw string) bool {
 // This uploads once and never follows a redirect or fetches a remote URL.
 func (c *Client) MailUploadPart(ctx context.Context, input MailUpload) (MailPart, error) {
 	const operation = "mail_upload"
-	if input.Body == nil || input.Size < 0 || input.Size > 10<<20 || !field(input.Filename, 255, true) || strings.ContainsAny(input.Filename, "/\\") {
+	if !validMailUpload(input) {
 		return MailPart{}, invalid(operation)
 	}
-	media, _, err := mime.ParseMediaType(input.MediaType)
-	if err != nil || media == "" {
-		return MailPart{}, invalid(operation)
-	}
-	if err = c.lock(ctx); err != nil {
+	if err := c.lock(ctx); err != nil {
 		return MailPart{}, err
 	}
 	defer c.unlock()
@@ -89,25 +85,9 @@ func (c *Client) MailUploadPart(ctx context.Context, input MailUpload) (MailPart
 	hash := sha256.New()
 	stream := &countedUpload{reader: io.TeeReader(io.LimitReader(input.Body, input.Size+1), hash)}
 	trace := &sendTrace{}
-	request, err := http.NewRequestWithContext(trace.context(ctx), http.MethodPost, u.String(), io.NopCloser(stream))
+	request, err := c.newMailUploadRequest(trace.context(ctx), u, input, stream)
 	if err != nil {
 		return MailPart{}, invalid(operation)
-	}
-	request.ContentLength = input.Size
-	if input.Size == 0 {
-		request.Body = http.NoBody
-	}
-	request.GetBody = nil
-	request.Header.Set("Accept", "application/json")
-	request.Header.Set("Content-Type", "multipart/form-data")
-	request.Header.Set("X-channel", "XHR")
-	request.Header.Set("X-File-Name", strings.ReplaceAll(url.QueryEscape(input.Filename), "+", "%20"))
-	request.Header.Set("X-File-Size", strconv.FormatInt(input.Size, 10))
-	request.Header.Set("Origin", homeOrigin(c.document.Principal.Region))
-	request.Header.Set("Referer", homeOrigin(c.document.Principal.Region)+"/")
-	request.Header.Set("User-Agent",serviceUserAgent)
-	for _, cookie := range c.jar.Cookies(u) {
-		request.AddCookie(cookie)
 	}
 	uploadClient := *c.http
 	uploadClient.Timeout = 180 * time.Second
@@ -133,26 +113,84 @@ func (c *Client) MailUploadPart(ctx context.Context, input MailUpload) (MailPart
 	if err = diagnose(operation, result, true); err != nil {
 		return MailPart{}, err
 	}
-	media, _, err = mime.ParseMediaType(response.Header.Get("Content-Type"))
+	media, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if err != nil || media != "application/json" && media != "text/json" || uniqueJSON(result.body) != nil {
 		return MailPart{}, &Error{Kind: MalformedResponse, Operation: operation, Unknown: true}
 	}
-	var descriptor struct {
-		Status *json.Number `json:"status"`
-		UID    string       `json:"uid"`
-		URL    string       `json:"url"`
-		Part   struct {
-			Type      string `json:"type"`
-			GUID      string `json:"guid"`
-			Name      string `json:"name"`
-			Filename  string `json:"filename"`
-			URL       string `json:"url"`
-			Size      int64  `json:"size"`
-			MediaType string `json:"datatype"`
-			Encoding  string `json:"encoding"`
-		} `json:"msgPart"`
+	return c.decodeMailPartDescriptor(result.body, input, stream.count, hash.Sum(nil))
+}
+
+// validMailUpload is the pre-send input fence: anything rejected here was
+// never sent, so the caller may correct it without unknown-outcome handling.
+func validMailUpload(input MailUpload) bool {
+	if input.Body == nil || input.Size < 0 || input.Size > 10<<20 || !field(input.Filename, 255, true) || strings.ContainsAny(input.Filename, "/\\") {
+		return false
 	}
-	if json.Unmarshal(result.body, &descriptor) != nil || descriptor.Status == nil || descriptor.UID == "" || descriptor.Part.Type != "CoreMail.MessagePart" || descriptor.Part.Encoding == "" || !field(descriptor.Part.GUID, 512, true) || !strings.HasPrefix(descriptor.Part.GUID, "cachedpart:") || descriptor.Part.Name != input.Filename || descriptor.Part.Filename != input.Filename || descriptor.Part.Size != input.Size || !c.validPartURL(descriptor.Part.URL) || descriptor.URL != descriptor.Part.URL || stream.count != input.Size || subtle.ConstantTimeCompare(hash.Sum(nil), input.SHA256[:]) != 1 {
+	media, _, err := mime.ParseMediaType(input.MediaType)
+	return err == nil && media != ""
+}
+
+// newMailUploadRequest builds the single non-replayable upload request:
+// GetBody is nil and the counted stream is the only body source.
+func (c *Client) newMailUploadRequest(ctx context.Context, u *url.URL, input MailUpload, stream *countedUpload) (*http.Request, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), io.NopCloser(stream))
+	if err != nil {
+		return nil, err
+	}
+	request.ContentLength = input.Size
+	if input.Size == 0 {
+		request.Body = http.NoBody
+	}
+	request.GetBody = nil
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Content-Type", "multipart/form-data")
+	request.Header.Set("X-channel", "XHR")
+	request.Header.Set("X-File-Name", strings.ReplaceAll(url.QueryEscape(input.Filename), "+", "%20"))
+	request.Header.Set("X-File-Size", strconv.FormatInt(input.Size, 10))
+	request.Header.Set("Origin", homeOrigin(c.document.Principal.Region))
+	request.Header.Set("Referer", homeOrigin(c.document.Principal.Region)+"/")
+	request.Header.Set("User-Agent", serviceUserAgent)
+	for _, cookie := range c.jar.Cookies(u) {
+		request.AddCookie(cookie)
+	}
+	return request, nil
+}
+
+type mailPartDescriptor struct {
+	Status *json.Number `json:"status"`
+	UID    string       `json:"uid"`
+	URL    string       `json:"url"`
+	Part   struct {
+		Type      string `json:"type"`
+		GUID      string `json:"guid"`
+		Name      string `json:"name"`
+		Filename  string `json:"filename"`
+		URL       string `json:"url"`
+		Size      int64  `json:"size"`
+		MediaType string `json:"datatype"`
+		Encoding  string `json:"encoding"`
+	} `json:"msgPart"`
+}
+
+// mailPartDescriptorMatches binds the returned descriptor to the exact bytes
+// sent: same name, size, counted length and SHA-256, on a valid part URL.
+// Field order preserves the original short-circuit evaluation order.
+func (c *Client) mailPartDescriptorMatches(d mailPartDescriptor, input MailUpload, count int64, digest []byte) bool {
+	return d.Status != nil && d.UID != "" && d.Part.Type == "CoreMail.MessagePart" &&
+		d.Part.Encoding != "" && field(d.Part.GUID, 512, true) &&
+		strings.HasPrefix(d.Part.GUID, "cachedpart:") && d.Part.Name == input.Filename &&
+		d.Part.Filename == input.Filename && d.Part.Size == input.Size &&
+		c.validPartURL(d.Part.URL) && d.URL == d.Part.URL && count == input.Size &&
+		subtle.ConstantTimeCompare(digest, input.SHA256[:]) == 1
+}
+
+// decodeMailPartDescriptor validates a post-send descriptor. Every failure
+// is Unknown: the part may exist server-side and must not be re-uploaded
+// blindly.
+func (c *Client) decodeMailPartDescriptor(body []byte, input MailUpload, count int64, digest []byte) (MailPart, error) {
+	const operation = "mail_upload"
+	var descriptor mailPartDescriptor
+	if json.Unmarshal(body, &descriptor) != nil || !c.mailPartDescriptorMatches(descriptor, input, count, digest) {
 		return MailPart{}, &Error{Kind: MalformedResponse, Operation: operation, Code: "PART_DESCRIPTOR", Unknown: true}
 	}
 	actual, _, err := mime.ParseMediaType(descriptor.Part.MediaType)

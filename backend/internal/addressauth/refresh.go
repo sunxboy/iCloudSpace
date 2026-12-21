@@ -38,43 +38,28 @@ func opaque(prefix string) (string, error) {
 	return prefix + base64.RawURLEncoding.EncodeToString(b[:]), nil
 }
 
-// Refresh exchanges the two independently granted long-lived authenticators.
-// A retained bundle and a previous bearer do not contribute any authority.
-// The read scope spans COMMIT so a concurrent full revoke cannot miss newly
-// issued access. It never acquires the source's network-operation guard.
-func (a *Authority) Refresh(ctx context.Context, request RefreshRequest) (IssuedAccess, error) {
+func validateRefreshRequest(a *Authority, request RefreshRequest) (Selector, map[Purpose]bool, error) {
 	if a == nil || !validSecret(request.ClientID) || !validSecret(request.RefreshToken) {
-		return IssuedAccess{}, ErrUnauthenticated
+		return Selector{}, nil, ErrUnauthenticated
 	}
 	selector, e := normalizeSelector(request.Selector)
 	if e != nil {
-		return IssuedAccess{}, ErrUnauthenticated
+		return Selector{}, nil, ErrUnauthenticated
 	}
 	requested := make(map[Purpose]bool)
 	for _, p := range request.Purposes {
 		if !validPurpose(p) {
-			return IssuedAccess{}, ErrInvalid
+			return Selector{}, nil, ErrInvalid
 		}
 		requested[p] = true
 	}
-	release, e := a.gate.read(ctx)
-	if e != nil {
-		return IssuedAccess{}, e
-	}
-	defer release()
-	if !a.readReady() {
-		return IssuedAccess{}, ErrOutcomeUnknown
-	}
-	tx, e := a.db.BeginTx(ctx, nil)
-	if e != nil {
-		return IssuedAccess{}, storageError(ctx)
-	}
-	defer tx.Rollback()
-	if e = a.checkWritable(ctx, tx); e != nil {
-		return IssuedAccess{}, e
-	}
-	now := a.clock()
-	client, refresh := Hash(request.ClientID), Hash(request.RefreshToken)
+	return selector, requested, nil
+}
+
+// lookupRefreshIdentity finds the unique owner of both factors. It is
+// only a way to determine that owner, never a stale authorization
+// decision: lockRefreshScope rechecks both factors after row waits.
+func lookupRefreshIdentity(ctx context.Context, tx *sql.Tx, client, refresh [32]byte, now int64, selector Selector) (Identity, error) {
 	rows, e := tx.QueryContext(ctx, `SELECT DISTINCT s.id,a.id,s.source_generation,a.auth_generation,a.uid_validity,a.normalized_email
  FROM space.private_addresses a JOIN space.mail_sources s ON s.id=a.source_id
  JOIN space.address_grants c ON c.source_id=a.source_id AND c.address_id=a.id
@@ -88,60 +73,65 @@ func (a *Authority) Refresh(ctx context.Context, request RefreshRequest) (Issued
  AND a.lifecycle='confirmed' AND a.deleted_at IS NULL AND a.enabled AND s.enabled
  AND ($6::bigint=0 OR a.id=$6) AND ($7::text='' OR a.normalized_email=$7) LIMIT 2`, client[:], refresh[:], HashScheme, HashVersion, now, selector.AddressID, selector.Email)
 	if e != nil {
-		return IssuedAccess{}, storageError(ctx)
+		return Identity{}, storageError(ctx)
 	}
 	var identity Identity
 	n := 0
 	for rows.Next() {
 		if e = rows.Scan(&identity.SourceID, &identity.AddressID, &identity.SourceGeneration, &identity.Generation, &identity.UIDValidity, &identity.Email); e != nil {
 			rows.Close()
-			return IssuedAccess{}, ErrStorage
+			return Identity{}, ErrStorage
 		}
 		n++
 	}
 	e = rows.Err()
 	rows.Close()
 	if e != nil {
-		return IssuedAccess{}, storageError(ctx)
+		return Identity{}, storageError(ctx)
 	}
 	if n != 1 {
-		return IssuedAccess{}, ErrUnauthenticated
+		return Identity{}, ErrUnauthenticated
 	}
+	return identity, nil
+}
+
+func (a *Authority) lockRefreshScope(ctx context.Context, tx *sql.Tx, identity Identity, client, refresh [32]byte) (int64, error) {
+	var e error
 	// Fixed parent/child row ordering also serializes local source/address
 	// disable with this transaction. No external I/O occurs under these locks.
 	var enabled bool
 	if e = tx.QueryRowContext(ctx, `SELECT enabled FROM space.mail_sources WHERE id=$1 FOR UPDATE`, identity.SourceID).Scan(&enabled); e != nil || !enabled {
-		return IssuedAccess{}, ErrUnauthenticated
+		return 0, ErrUnauthenticated
 	}
 	var gen, sourceGen, uidValidity int64
 	var email, lifecycle string
 	var deleted sql.NullInt64
 	if e = tx.QueryRowContext(ctx, `SELECT a.auth_generation,s.source_generation,a.uid_validity,a.normalized_email,a.lifecycle,a.deleted_at,a.enabled FROM space.private_addresses a JOIN space.mail_sources s ON s.id=a.source_id WHERE a.source_id=$1 AND a.id=$2 FOR UPDATE OF a`, identity.SourceID, identity.AddressID).Scan(&gen, &sourceGen, &uidValidity, &email, &lifecycle, &deleted, &enabled); e != nil || !enabled || deleted.Valid || lifecycle != "confirmed" || gen != identity.Generation || sourceGen != identity.SourceGeneration || uidValidity != identity.UIDValidity || email != identity.Email {
-		return IssuedAccess{}, ErrUnauthenticated
+		return 0, ErrUnauthenticated
 	}
 	// Recheck both factors after row waits; the preliminary lookup was only a
 	// way to determine a unique owner, never a stale authorization decision.
 	var factors int
 	if e = tx.QueryRowContext(ctx, `SELECT count(DISTINCT authenticator_kind) FROM space.address_grants WHERE source_id=$1 AND address_id=$2 AND auth_generation=$3 AND hash_scheme=$4 AND hash_version=$5 AND parent_grant_id IS NULL AND revoked_at IS NULL AND issued_at<=$6 AND (expires_at IS NULL OR expires_at>$6) AND ((authenticator_kind='client_id' AND purpose='oauth_client' AND authenticator_hash=$7) OR (authenticator_kind='refresh_token' AND purpose='oauth_refresh' AND authenticator_hash=$8))`, identity.SourceID, identity.AddressID, gen, HashScheme, HashVersion, a.clock(), client[:], refresh[:]).Scan(&factors); e != nil {
-		return IssuedAccess{}, storageError(ctx)
+		return 0, storageError(ctx)
 	}
 	if factors != 2 {
-		return IssuedAccess{}, ErrUnauthenticated
+		return 0, ErrUnauthenticated
 	}
-	now = a.clock()
-	if now > math.MaxInt64-int64(time.Hour) {
-		return IssuedAccess{}, ErrInvalid
-	}
-	rows, e = tx.QueryContext(ctx, `SELECT DISTINCT purpose FROM space.address_grants WHERE source_id=$1 AND address_id=$2 AND auth_generation=$3 AND hash_scheme=$4 AND hash_version=$5 AND octet_length(authenticator_hash)=32 AND parent_grant_id IS NULL AND revoked_at IS NULL AND issued_at<=$6 AND (expires_at IS NULL OR expires_at>$6) AND ((authenticator_kind='api_key' AND purpose IN ('mail_read','mail_consume','raw_read')) OR (authenticator_kind='imap_password' AND purpose='imap_login'))`, identity.SourceID, identity.AddressID, gen, HashScheme, HashVersion, now)
+	return gen, nil
+}
+
+func grantedRefreshPurposes(ctx context.Context, tx *sql.Tx, identity Identity, gen, now int64, requested map[Purpose]bool) ([]Purpose, error) {
+	rows, e := tx.QueryContext(ctx, `SELECT DISTINCT purpose FROM space.address_grants WHERE source_id=$1 AND address_id=$2 AND auth_generation=$3 AND hash_scheme=$4 AND hash_version=$5 AND octet_length(authenticator_hash)=32 AND parent_grant_id IS NULL AND revoked_at IS NULL AND issued_at<=$6 AND (expires_at IS NULL OR expires_at>$6) AND ((authenticator_kind='api_key' AND purpose IN ('mail_read','mail_consume','raw_read')) OR (authenticator_kind='imap_password' AND purpose='imap_login'))`, identity.SourceID, identity.AddressID, gen, HashScheme, HashVersion, now)
 	if e != nil {
-		return IssuedAccess{}, storageError(ctx)
+		return nil, storageError(ctx)
 	}
 	var purposes []Purpose
 	for rows.Next() {
 		var p Purpose
 		if rows.Scan(&p) != nil {
 			rows.Close()
-			return IssuedAccess{}, ErrStorage
+			return nil, ErrStorage
 		}
 		if len(requested) == 0 || requested[p] {
 			purposes = append(purposes, p)
@@ -150,12 +140,15 @@ func (a *Authority) Refresh(ctx context.Context, request RefreshRequest) (Issued
 	e = rows.Err()
 	rows.Close()
 	if e != nil {
-		return IssuedAccess{}, storageError(ctx)
+		return nil, storageError(ctx)
 	}
 	if len(purposes) == 0 {
-		return IssuedAccess{}, ErrUnauthenticated
+		return nil, ErrUnauthenticated
 	}
-	sort.Slice(purposes, func(i, j int) bool { return purposes[i] < purposes[j] })
+	return purposes, nil
+}
+
+func (a *Authority) issueRefreshAccess(ctx context.Context, tx *sql.Tx, identity Identity, gen int64, refresh [32]byte, purposes []Purpose, now int64) (IssuedAccess, error) {
 	token, e := opaque("spa_")
 	if e != nil {
 		return IssuedAccess{}, e
@@ -175,6 +168,53 @@ func (a *Authority) Refresh(ctx context.Context, request RefreshRequest) (Issued
 		return IssuedAccess{}, ErrOutcomeUnknown
 	}
 	return IssuedAccess{Token: token, ExpiresAt: expires, Identity: identity, Purposes: purposes}, nil
+}
+
+// Refresh exchanges the two independently granted long-lived authenticators.
+// A retained bundle and a previous bearer do not contribute any authority.
+// The read scope spans COMMIT so a concurrent full revoke cannot miss newly
+// issued access. It never acquires the source's network-operation guard.
+func (a *Authority) Refresh(ctx context.Context, request RefreshRequest) (IssuedAccess, error) {
+	selector, requested, e := validateRefreshRequest(a, request)
+	if e != nil {
+		return IssuedAccess{}, e
+	}
+	release, e := a.gate.read(ctx)
+	if e != nil {
+		return IssuedAccess{}, e
+	}
+	defer release()
+	if !a.readReady() {
+		return IssuedAccess{}, ErrOutcomeUnknown
+	}
+	tx, e := a.db.BeginTx(ctx, nil)
+	if e != nil {
+		return IssuedAccess{}, storageError(ctx)
+	}
+	defer tx.Rollback()
+	if e = a.checkWritable(ctx, tx); e != nil {
+		return IssuedAccess{}, e
+	}
+	now := a.clock()
+	client, refresh := Hash(request.ClientID), Hash(request.RefreshToken)
+	identity, e := lookupRefreshIdentity(ctx, tx, client, refresh, now, selector)
+	if e != nil {
+		return IssuedAccess{}, e
+	}
+	gen, e := a.lockRefreshScope(ctx, tx, identity, client, refresh)
+	if e != nil {
+		return IssuedAccess{}, e
+	}
+	now = a.clock()
+	if now > math.MaxInt64-int64(time.Hour) {
+		return IssuedAccess{}, ErrInvalid
+	}
+	purposes, e := grantedRefreshPurposes(ctx, tx, identity, gen, now, requested)
+	if e != nil {
+		return IssuedAccess{}, e
+	}
+	sort.Slice(purposes, func(i, j int) bool { return purposes[i] < purposes[j] })
+	return a.issueRefreshAccess(ctx, tx, identity, gen, refresh, purposes, now)
 }
 func insertDerivedGrant(ctx context.Context, tx *sql.Tx, source, address, generation int64, purpose string, hash []byte, now, expires, parent int64) error {
 	_, e := tx.ExecContext(ctx, `INSERT INTO space.address_grants(source_id,address_id,purpose,authenticator_kind,authenticator_hash,hash_scheme,hash_version,auth_generation,issued_at,expires_at,parent_grant_id) VALUES($1,$2,$3,'opaque',$4,$5,$6,$7,$8,$9,$10)`, source, address, purpose, hash, HashScheme, HashVersion, generation, now, expires, parent)

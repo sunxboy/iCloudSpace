@@ -285,35 +285,41 @@ func (a *ManagementSynchronization) batchProgress(w http.ResponseWriter, r *http
 	}
 	WriteResult(w, 200, currentMeta(w), result)
 }
-func (a *ManagementSynchronization) events(w http.ResponseWriter, r *http.Request) {
-	query, err := url.ParseQuery(r.URL.RawQuery)
-	var after uint64
-	var roundID string
-	if err == nil {
-		for key, values := range query {
-			if len(values) != 1 {
-				err = rounds.ErrInvalid
-				break
-			}
-			switch key {
-			case "after_sequence":
-				after, err = strconv.ParseUint(values[0], 10, 64)
-				if err == nil && strconv.FormatUint(after, 10) != values[0] {
-					err = rounds.ErrInvalid
-				}
-			case "round_id":
-				roundID = values[0]
-				if !synchronizationToken.MatchString(roundID) {
-					err = rounds.ErrInvalid
-				}
-			default:
+
+// parseSynchronizationEventsQuery admits only a canonical after_sequence
+// and/or a token-shaped round_id, each at most once.
+func parseSynchronizationEventsQuery(raw string) (after uint64, roundID string, err error) {
+	query, err := url.ParseQuery(raw)
+	if err != nil {
+		return 0, "", err
+	}
+	for key, values := range query {
+		if len(values) != 1 {
+			return 0, "", rounds.ErrInvalid
+		}
+		switch key {
+		case "after_sequence":
+			after, err = strconv.ParseUint(values[0], 10, 64)
+			if err == nil && strconv.FormatUint(after, 10) != values[0] {
 				err = rounds.ErrInvalid
 			}
-			if err != nil {
-				break
+		case "round_id":
+			roundID = values[0]
+			if !synchronizationToken.MatchString(roundID) {
+				err = rounds.ErrInvalid
 			}
+		default:
+			err = rounds.ErrInvalid
+		}
+		if err != nil {
+			return 0, "", err
 		}
 	}
+	return after, roundID, nil
+}
+
+func (a *ManagementSynchronization) events(w http.ResponseWriter, r *http.Request) {
+	after, roundID, err := parseSynchronizationEventsQuery(r.URL.RawQuery)
 	if err != nil {
 		a.fail(w, r, 0, 400, "invalid_request", "SYNCHRONIZATION_INPUT_INVALID", "Check the event sequence and original round identifier.")
 		return

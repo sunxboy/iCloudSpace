@@ -262,19 +262,8 @@ func InitializeAtomic(ctx context.Context, db *sql.DB, seed func(context.Context
 	if result.State != Empty {
 		return false, result.readinessError()
 	}
-	for _, migration := range Migrations() {
-		if _, err = tx.ExecContext(ctx, migration.SQL); err != nil {
-			return false, fmt.Errorf("apply canonical migration %d: %w", migration.Version, err)
-		}
-		catalog, err := catalogChecksum(ctx, tx)
-		if err != nil {
-			return false, err
-		}
-		if _, err = tx.ExecContext(ctx,
-			`INSERT INTO space.schema_migrations(version,name,checksum,catalog_checksum) VALUES ($1,$2,$3,$4)`,
-			migration.Version, migration.Name, migration.SHA256, catalog); err != nil {
-			return false, fmt.Errorf("record canonical migration %d: %w", migration.Version, err)
-		}
+	if err = applyMigrations(ctx, tx); err != nil {
+		return false, err
 	}
 	if seed != nil {
 		if err = seed(ctx, tx); err != nil {
@@ -292,6 +281,26 @@ func InitializeAtomic(ctx context.Context, db *sql.DB, seed func(context.Context
 		return false, ErrCommitUnknown
 	}
 	return true, nil
+}
+
+// applyMigrations applies each canonical migration and records its ledger
+// entry with the post-migration catalog checksum, in version order.
+func applyMigrations(ctx context.Context, tx *sql.Tx) error {
+	for _, migration := range Migrations() {
+		if _, err := tx.ExecContext(ctx, migration.SQL); err != nil {
+			return fmt.Errorf("apply canonical migration %d: %w", migration.Version, err)
+		}
+		catalog, err := catalogChecksum(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO space.schema_migrations(version,name,checksum,catalog_checksum) VALUES ($1,$2,$3,$4)`,
+			migration.Version, migration.Name, migration.SHA256, catalog); err != nil {
+			return fmt.Errorf("record canonical migration %d: %w", migration.Version, err)
+		}
+	}
+	return nil
 }
 
 func inspectTransaction(ctx context.Context, tx *sql.Tx) (Inspection, error) {
@@ -324,36 +333,58 @@ func inspectTransaction(ctx context.Context, tx *sql.Tx) (Inspection, error) {
 		result.State, result.Reason = Partial, "migration ledger is absent or has an unknown shape"
 		return result, nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT version,name,checksum,catalog_checksum FROM space.schema_migrations ORDER BY version`)
+	ledger, err := loadLedger(ctx, tx)
+	result.Ledger = ledger
+	if len(ledger) > 0 {
+		result.Version = ledger[len(ledger)-1].Version
+	}
 	if err != nil {
 		return result, err
 	}
+	return classifyLedger(ctx, tx, result)
+}
+
+// loadLedger reads the migration ledger in version order; on a scan
+// or iteration error it returns the entries read so far with the error,
+// preserving the partial diagnostic Inspection callers saw before.
+func loadLedger(ctx context.Context, tx *sql.Tx) ([]LedgerEntry, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT version,name,checksum,catalog_checksum FROM space.schema_migrations ORDER BY version`)
+	if err != nil {
+		return nil, err
+	}
+	var ledger []LedgerEntry
 	for rows.Next() {
 		var entry LedgerEntry
 		if err = rows.Scan(&entry.Version, &entry.Name, &entry.Checksum, &entry.CatalogChecksum); err != nil {
 			rows.Close()
-			return result, err
+			return ledger, err
 		}
-		result.Ledger = append(result.Ledger, entry)
-		result.Version = entry.Version
+		ledger = append(ledger, entry)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return result, err
+		return ledger, err
 	}
+	return ledger, nil
+}
+
+// classifyLedger decides readiness from a loaded ledger and the live
+// catalog checksum; it never migrates or repairs.
+func classifyLedger(ctx context.Context, tx *sql.Tx, result Inspection) (Inspection, error) {
 	if len(result.Ledger) == 0 {
 		result.State, result.Reason = Partial, "schema exists without an applied migration"
 		return result, nil
 	}
-	if err = validateKnownLedger(result.Ledger); err != nil {
+	if err := validateKnownLedger(result.Ledger); err != nil {
 		result.State, result.Reason = Incompatible, err.Error()
 		return result, nil
 	}
-	result.CatalogChecksum, err = catalogChecksum(ctx, tx)
+	catalog, err := catalogChecksum(ctx, tx)
 	if err != nil {
 		return result, err
 	}
+	result.CatalogChecksum = catalog
 	if result.CatalogChecksum != result.Ledger[len(result.Ledger)-1].CatalogChecksum {
 		result.State, result.Reason = Incompatible, "catalog differs from the applied migration"
 		return result, nil

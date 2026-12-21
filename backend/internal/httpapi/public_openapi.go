@@ -76,31 +76,78 @@ func publicSchemas() openObject {
 	}
 }
 
+// addPublicOperation registers one public operation with the shared
+// response envelope and path-parameter derivation.
+func addPublicOperation(paths openObject, method, path, id, summary, purpose string, schema any) {
+	responses := openObject{"200": openResponse("Success; a GET never consumes or writes Seen.", openEnvelope(schema)), "400": openResponse("Invalid exact input.", openRef("Failure")), "401": openResponse("Missing, expired, revoked or wrong credential.", openRef("Failure")), "403": openResponse("Purpose or mailbox denied.", openRef("Failure")), "404": openResponse("No matching resource.", openRef("Failure")), "410": openResponse("Original unavailable; no invented complete MIME.", openRef("Failure")), "422": openResponse("Stored content cannot be presented safely.", openRef("Failure")), "500": openResponse("Controlled storage failure.", openRef("Failure")), "503": openResponse("Temporarily unavailable; unknown commands must not be replayed.", openRef("Failure"))}
+	op := openObject{"operationId": id, "summary": summary, "responses": responses, "security": []any{openObject{"MailboxAPIKey": []string{}}, openObject{"OpaqueBearer": []string{}}}, "x-required-purpose": purpose}
+	var parameters []any
+	if strings.Contains(path, "{address_id}") {
+		parameters = append(parameters, openParameter("address_id", "path", openRef("Identifier"), true))
+	}
+	if strings.Contains(path, "{uid}") {
+		parameters = append(parameters, openParameter("uid", "path", openRef("UID"), true))
+	}
+	if strings.Contains(path, "{part}") {
+		parameters = append(parameters, openParameter("part", "path", openObject{"type": "string", "pattern": "^(root|[1-9][0-9]*(\\.[1-9][0-9]*)*)$"}, true))
+	}
+	if len(parameters) > 0 {
+		op["parameters"] = parameters
+	}
+	item, ok := paths[path].(openObject)
+	if !ok {
+		item = openObject{}
+		paths[path] = item
+	}
+	item[strings.ToLower(method)] = op
+}
+
+// addPublicRawDownloadPaths registers the verified-original download
+// operations, including byte-Range support for MIME downloads.
+func addPublicRawDownloadPaths(paths openObject, p string) {
+	for _, e := range []struct{ suffix, id, summary, media string }{
+		{"/raw/latest", "p.mail.rawLatest", "Latest verified available MIME, skipping unavailable originals", "message/rfc822"},
+		{"/messages/{uid}/raw", "p.mail.raw", "Exact original MIME download", "message/rfc822"},
+		{"/messages/{uid}/attachments/{part}", "p.mail.attachment", "Decoded verified attachment download", "*/*"},
+	} {
+		addPublicOperation(paths, "GET", p+e.suffix, e.id, e.summary, "raw_read", openObject{})
+		op := paths[p+e.suffix].(openObject)["get"].(openObject)
+		responses := op["responses"].(openObject)
+		response := openObject{"description": "Verified original bytes; incomplete stream is a failed download.", "content": openObject{e.media: openObject{"schema": openObject{"type": "string", "format": "binary"}}}}
+		responses["200"] = response
+		if e.media == "message/rfc822" {
+			responses["206"] = response
+			responses["416"] = openObject{"description": "Unsatisfiable byte Range."}
+			op["parameters"] = append(op["parameters"].([]any), openParameter("Range", "header", openString(), false))
+		}
+	}
+}
+
+// addExternalRegistrationPaths registers the deployment-credential
+// external registration register/query pair.
+func addExternalRegistrationPaths(paths openObject) {
+	for _, query := range []bool{false, true} {
+		path := ExternalRegistrationBase
+		id, summary, input := "e.external_registration.register", "Local external registration without provider actions", "ExternalRegistrationInput"
+		if query {
+			path += "/query"
+			id, summary, input = "e.external_registration.query", "Query original registration, not a retry", "ExternalRegistrationQuery"
+		}
+		addPublicOperation(paths, "POST", path, id, summary, "separate deployment credential", openRef("ExternalRegistration"))
+		op := paths[path].(openObject)["post"].(openObject)
+		op["security"] = []any{openObject{"DeploymentBearer": []string{}}}
+		op["requestBody"] = openObject{"required": true, "description": "Exactly known fields, all strings;4096-byte JSON maximum. Same operation_key cannot register again.", "content": openJSON(openRef(input))}
+		responses := op["responses"].(openObject)
+		responses["409"] = openResponse("Conflict or existing original operation requires query.", openRef("Failure"))
+		if !query {
+			responses["201"] = responses["200"]
+			delete(responses, "200")
+		}
+	}
+}
+
 func publicOpenAPI() openObject {
 	paths := openObject{}
-	add := func(method, path, id, summary, purpose string, schema any) {
-		responses := openObject{"200": openResponse("Success; a GET never consumes or writes Seen.", openEnvelope(schema)), "400": openResponse("Invalid exact input.", openRef("Failure")), "401": openResponse("Missing, expired, revoked or wrong credential.", openRef("Failure")), "403": openResponse("Purpose or mailbox denied.", openRef("Failure")), "404": openResponse("No matching resource.", openRef("Failure")), "410": openResponse("Original unavailable; no invented complete MIME.", openRef("Failure")), "422": openResponse("Stored content cannot be presented safely.", openRef("Failure")), "500": openResponse("Controlled storage failure.", openRef("Failure")), "503": openResponse("Temporarily unavailable; unknown commands must not be replayed.", openRef("Failure"))}
-		op := openObject{"operationId": id, "summary": summary, "responses": responses, "security": []any{openObject{"MailboxAPIKey": []string{}}, openObject{"OpaqueBearer": []string{}}}, "x-required-purpose": purpose}
-		var parameters []any
-		if strings.Contains(path, "{address_id}") {
-			parameters = append(parameters, openParameter("address_id", "path", openRef("Identifier"), true))
-		}
-		if strings.Contains(path, "{uid}") {
-			parameters = append(parameters, openParameter("uid", "path", openRef("UID"), true))
-		}
-		if strings.Contains(path, "{part}") {
-			parameters = append(parameters, openParameter("part", "path", openObject{"type": "string", "pattern": "^(root|[1-9][0-9]*(\\.[1-9][0-9]*)*)$"}, true))
-		}
-		if len(parameters) > 0 {
-			op["parameters"] = parameters
-		}
-		item, ok := paths[path].(openObject)
-		if !ok {
-			item = openObject{}
-			paths[path] = item
-		}
-		item[strings.ToLower(method)] = op
-	}
 	p := PublicMailBase + "/addresses/{address_id}"
 	for _, e := range []struct{ suffix, id, summary, purpose, schema string }{
 		{"/latest", "p.mail.latest", "Latest exact snapshot", "latest_read or mail_read", "MailSnapshot"}, {"/recent", "p.mail.recent", "Unconsumed current snapshot in [now-1h,now]", "latest_read or mail_read", "MailSnapshot"},
@@ -112,7 +159,7 @@ func publicOpenAPI() openObject {
 		if e.schema == "MailCode" {
 			schema = openArray(schema)
 		}
-		add("GET", p+e.suffix, e.id, e.summary, e.purpose, schema)
+		addPublicOperation(paths, "GET", p+e.suffix, e.id, e.summary, e.purpose, schema)
 	}
 	for _, suffix := range []string{"/messages", "/raw/messages"} {
 		op := paths[p+suffix].(openObject)["get"].(openObject)
@@ -121,35 +168,20 @@ func publicOpenAPI() openObject {
 	}
 	op := paths[p+"/codes"].(openObject)["get"].(openObject)
 	op["parameters"] = append(op["parameters"].([]any), openParameter("limit", "query", openObject{"type": "integer", "minimum": 1, "maximum": 100, "default": 100}, false))
-	add("GET", p+"/codes/latest/text", "p.mail.latestCodeText", "Latest code as exactly six ASCII bytes or empty204", "mail_read", openObject{})
+	addPublicOperation(paths, "GET", p+"/codes/latest/text", "p.mail.latestCodeText", "Latest code as exactly six ASCII bytes or empty204", "mail_read", openObject{})
 	text := paths[p+"/codes/latest/text"].(openObject)["get"].(openObject)["responses"].(openObject)
 	text["200"] = openObject{"description": "Exactly six ASCII digit bytes.", "content": openObject{"text/plain": openObject{"schema": openObject{"type": "string", "pattern": "^[0-9]{6}$"}}}}
 	text["204"] = openObject{"description": "No retained code; no body."}
-	for _, e := range []struct{ suffix, id, summary, media string }{
-		{"/raw/latest", "p.mail.rawLatest", "Latest verified available MIME, skipping unavailable originals", "message/rfc822"},
-		{"/messages/{uid}/raw", "p.mail.raw", "Exact original MIME download", "message/rfc822"},
-		{"/messages/{uid}/attachments/{part}", "p.mail.attachment", "Decoded verified attachment download", "*/*"},
-	} {
-		add("GET", p+e.suffix, e.id, e.summary, "raw_read", openObject{})
-		op := paths[p+e.suffix].(openObject)["get"].(openObject)
-		responses := op["responses"].(openObject)
-		response := openObject{"description": "Verified original bytes; incomplete stream is a failed download.", "content": openObject{e.media: openObject{"schema": openObject{"type": "string", "format": "binary"}}}}
-		responses["200"] = response
-		if e.media == "message/rfc822" {
-			responses["206"] = response
-			responses["416"] = openObject{"description": "Unsatisfiable byte Range."}
-			op["parameters"] = append(op["parameters"].([]any), openParameter("Range", "header", openString(), false))
-		}
-	}
-	add("GET", p+"/messages/{uid}/render", "p.mail.render", "Sanitized HTML fragment from verified original", "raw_read", openRecord(openObject{"html": openString()}, "html"))
+	addPublicRawDownloadPaths(paths, p)
+	addPublicOperation(paths, "GET", p+"/messages/{uid}/render", "p.mail.render", "Sanitized HTML fragment from verified original", "raw_read", openRecord(openObject{"html": openString()}, "html"))
 	for _, e := range []struct{ suffix, id, summary string }{{"/consume", "p.mail.consume", "Consume exact snapshot once and persist Seen intent"}, {"/claims/query", "p.mail.queryClaim", "Query original claim; never consume or STORE again"}} {
-		add("POST", p+e.suffix, e.id, e.summary, "mail_consume", openRef("MailClaim"))
+		addPublicOperation(paths, "POST", p+e.suffix, e.id, e.summary, "mail_consume", openRef("MailClaim"))
 		op := paths[p+e.suffix].(openObject)["post"].(openObject)
 		op["requestBody"] = openObject{"required": true, "description": "16KiB maximum. Original claim_key and exact immutable reference are retained on unknown.", "content": openJSON(openRef("MailClaimInput"))}
 		op["responses"].(openObject)["409"] = openResponse("Snapshot changed or already consumed; do not replay.", openRef("Failure"))
 	}
 	for _, e := range []struct{ suffix, id, summary, schema string }{{"/access/derive", "p.mail.derive", "Explicit APIKey-derived narrow opaque grant", "MailDerive"}, {"/access/refresh", "p.mail.refresh", "JSON exchange of existing client_id and refresh_token", "MailRefresh"}} {
-		add("POST", p+e.suffix, e.id, e.summary, "explicit authenticator factors", openRef("MailAccess"))
+		addPublicOperation(paths, "POST", p+e.suffix, e.id, e.summary, "explicit authenticator factors", openRef("MailAccess"))
 		op := paths[p+e.suffix].(openObject)["post"].(openObject)
 		op["requestBody"] = openObject{"required": true, "description": "Explicit exchange only; no automatic retry or long-secret rotation.", "content": openJSON(openRef(e.schema))}
 		responses := op["responses"].(openObject)
@@ -161,24 +193,7 @@ func publicOpenAPI() openObject {
 			op["security"] = []any{}
 		}
 	}
-	for _, query := range []bool{false, true} {
-		path := ExternalRegistrationBase
-		id, summary, input := "e.external_registration.register", "Local external registration without provider actions", "ExternalRegistrationInput"
-		if query {
-			path += "/query"
-			id, summary, input = "e.external_registration.query", "Query original registration, not a retry", "ExternalRegistrationQuery"
-		}
-		add("POST", path, id, summary, "separate deployment credential", openRef("ExternalRegistration"))
-		op := paths[path].(openObject)["post"].(openObject)
-		op["security"] = []any{openObject{"DeploymentBearer": []string{}}}
-		op["requestBody"] = openObject{"required": true, "description": "Exactly known fields, all strings;4096-byte JSON maximum. Same operation_key cannot register again.", "content": openJSON(openRef(input))}
-		responses := op["responses"].(openObject)
-		responses["409"] = openResponse("Conflict or existing original operation requires query.", openRef("Failure"))
-		if !query {
-			responses["201"] = responses["200"]
-			delete(responses, "200")
-		}
-	}
+	addExternalRegistrationPaths(paths)
 	paths[OAuthTokenPath] = openObject{"post": oauthOpenOperation()}
 	paths["/healthz"] = openObject{"get": openObject{"operationId": "absolute.health.health", "summary": "Readiness without installation secrets", "security": []any{}, "responses": openObject{"200": openResponse("Ready status only; not migration or delivery evidence.", openRecord(openObject{"status": openObject{"const": "ok"}}, "status")), "503": openResponse("Unavailable.", openRecord(openObject{"status": openObject{"const": "unavailable"}}, "status"))}}}
 	for _, e := range []struct{ path, id, summary, media string }{{"/docs/", "public.docs", "Public documentation", "text/html"}, {"/openapi.json", "public.openapi", "Public OpenAPI3.1 specification", "application/json"}, {"/viewer/addresses/{address_id}", "public.viewer", "Standalone raw_read viewer shell; fragment credential stays in browser", "text/html"}} {

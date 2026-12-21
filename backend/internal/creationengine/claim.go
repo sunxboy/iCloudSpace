@@ -30,52 +30,20 @@ func (e *Engine) claim(ctx context.Context, id int64) (Attempt, int64, error) {
 	if blocked {
 		return Attempt{}, 0, ErrUnresolved
 	}
-	if !eligible(source) || p.ScheduleKind != "scheduled" || p.AttemptsPerRound < 1 || p.AttemptsPerRound > MaximumAttempts {
-		return Attempt{}, 0, ErrIneligible
-	}
-	now := e.options.Clock()
-	if p.CooldownUntil != nil && *p.CooldownUntil > now {
-		return Attempt{}, 0, ErrNotDue
-	}
-	if p.LastAttemptedAt != nil {
-		next, err := add(*p.LastAttemptedAt, int64(MinimumInterval))
-		if err != nil {
-			return Attempt{}, 0, err
-		}
-		if next > now {
-			return Attempt{}, 0, ErrNotDue
-		}
-	}
-	cutoff, err := add(now, -int64(RoundDuration))
-	if err != nil {
+	if err := claimEligibilityGate(source, p); err != nil {
 		return Attempt{}, 0, err
 	}
-	var recent int
-	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM space.creation_attempts WHERE source_id=$1 AND claimed_at>$2`, id, cutoff).Scan(&recent); err != nil {
-		return Attempt{}, 0, storage(ctx)
+	now := e.options.Clock()
+	if err := claimTimingGate(p, now); err != nil {
+		return Attempt{}, 0, err
 	}
-	if recent >= MaximumAttempts {
-		return Attempt{}, 0, ErrNotDue
-	}
-	if p.MaximumAddresses > 0 {
-		var n int
-		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM space.private_addresses WHERE source_id=$1 AND enabled AND deleted_at IS NULL`, id).Scan(&n); err != nil {
-			return Attempt{}, 0, storage(ctx)
-		}
-		if n >= p.MaximumAddresses {
-			return Attempt{}, 0, ErrCapacity
-		}
+	if err := claimCountGate(ctx, tx, id, p, now); err != nil {
+		return Attempt{}, 0, err
 	}
 	var slot Slot
 	err = tx.QueryRowContext(ctx, `SELECT source_id,policy_revision,scheduled_for,state FROM space.creation_slots WHERE source_id=$1 AND state='scheduled' ORDER BY scheduled_for,policy_revision LIMIT 1 FOR UPDATE`, id).Scan(&slot.SourceID, &slot.PolicyRevision, &slot.ScheduledFor, &slot.State)
 	if errors.Is(err, sql.ErrNoRows) {
-		if err = e.replan(ctx, tx, p, now, now, "creation_round_planned"); err != nil {
-			return Attempt{}, 0, err
-		}
-		if err = commit(tx); err != nil {
-			return Attempt{}, 0, err
-		}
-		return Attempt{}, 0, ErrNotDue
+		return Attempt{}, 0, e.replanNotDue(ctx, tx, p, now, now, "creation_round_planned")
 	}
 	if err != nil {
 		return Attempt{}, 0, storage(ctx)
@@ -92,13 +60,7 @@ func (e *Engine) claim(ctx context.Context, id int64) (Attempt, int64, error) {
 		if err != nil {
 			return Attempt{}, 0, err
 		}
-		if err = e.replan(ctx, tx, p, first, now, "creation_overdue_replanned"); err != nil {
-			return Attempt{}, 0, err
-		}
-		if err = commit(tx); err != nil {
-			return Attempt{}, 0, err
-		}
-		return Attempt{}, 0, ErrNotDue
+		return Attempt{}, 0, e.replanNotDue(ctx, tx, p, first, now, "creation_overdue_replanned")
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO space.creation_attempts(source_id,policy_revision,scheduled_for,ordinal,state,error_code,created_at) VALUES($1,$2,$3,0,'scheduled','',$4) ON CONFLICT(source_id,policy_revision,scheduled_for,ordinal) DO NOTHING`, id, slot.PolicyRevision, slot.ScheduledFor, now); err != nil {
 		return Attempt{}, 0, storage(ctx)
@@ -140,6 +102,72 @@ func (e *Engine) claim(ctx context.Context, id int64) (Attempt, int64, error) {
 	}
 	return a, source.revision, nil
 }
+
+// claimEligibilityGate is the policy-shape half of the claim gate, checked
+// before the clock is read, exactly as the inline checks were ordered.
+func claimEligibilityGate(source sourceState, p Policy) error {
+	if !eligible(source) || p.ScheduleKind != "scheduled" || p.AttemptsPerRound < 1 || p.AttemptsPerRound > MaximumAttempts {
+		return ErrIneligible
+	}
+	return nil
+}
+
+// claimTimingGate enforces cooldown and the minimum interval since the last
+// attempt; both are "not due", never a retryable conflict.
+func claimTimingGate(p Policy, now int64) error {
+	if p.CooldownUntil != nil && *p.CooldownUntil > now {
+		return ErrNotDue
+	}
+	if p.LastAttemptedAt != nil {
+		next, err := add(*p.LastAttemptedAt, int64(MinimumInterval))
+		if err != nil {
+			return err
+		}
+		if next > now {
+			return ErrNotDue
+		}
+	}
+	return nil
+}
+
+// claimCountGate enforces the per-round attempt ceiling and, when configured,
+// the address capacity, using the same locked transaction as the claim.
+func claimCountGate(ctx context.Context, tx *sql.Tx, id int64, p Policy, now int64) error {
+	cutoff, err := add(now, -int64(RoundDuration))
+	if err != nil {
+		return err
+	}
+	var recent int
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM space.creation_attempts WHERE source_id=$1 AND claimed_at>$2`, id, cutoff).Scan(&recent); err != nil {
+		return storage(ctx)
+	}
+	if recent >= MaximumAttempts {
+		return ErrNotDue
+	}
+	if p.MaximumAddresses > 0 {
+		var n int
+		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM space.private_addresses WHERE source_id=$1 AND enabled AND deleted_at IS NULL`, id).Scan(&n); err != nil {
+			return storage(ctx)
+		}
+		if n >= p.MaximumAddresses {
+			return ErrCapacity
+		}
+	}
+	return nil
+}
+
+// replanNotDue replans and commits, then reports not-due: the replanned
+// slots are durable even though this claim attempt does not proceed.
+func (e *Engine) replanNotDue(ctx context.Context, tx *sql.Tx, p Policy, first, now int64, phase string) error {
+	if err := e.replan(ctx, tx, p, first, now, phase); err != nil {
+		return err
+	}
+	if err := commit(tx); err != nil {
+		return err
+	}
+	return ErrNotDue
+}
+
 func (e *Engine) replan(ctx context.Context, tx *sql.Tx, p Policy, first, now int64, phase string) error {
 	revision, err := nextRevision(p.Revision)
 	if err != nil {

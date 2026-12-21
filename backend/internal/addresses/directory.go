@@ -14,6 +14,45 @@ func expectedForward(src source) (string, error) {
 	return forward, nil
 }
 
+func directoryForwardSet(directory Directory, selected string) (map[string]bool, error) {
+	if len(directory.ForwardAddresses) == 0 {
+		return nil, ErrDirectory
+	}
+	forwardSet := map[string]bool{}
+	for _, v := range directory.ForwardAddresses {
+		n, e := NormalizeAddress(v)
+		if e != nil || forwardSet[n] {
+			return nil, ErrDirectory
+		}
+		forwardSet[n] = true
+	}
+	if selected != "" && !forwardSet[selected] {
+		return nil, ErrDirectory
+	}
+	return forwardSet, nil
+}
+
+func validateDirectoryEntries(entries []RemoteAddress, forwardSet map[string]bool) ([]RemoteAddress, error) {
+	ids := map[string]bool{}
+	emails := map[string]bool{}
+	out := make([]RemoteAddress, len(entries))
+	for i, r := range entries {
+		var err error
+		r.Address, err = NormalizeAddress(r.Address)
+		if err != nil {
+			return nil, ErrDirectory
+		}
+		r.Forward, err = NormalizeAddress(r.Forward)
+		if err != nil || !forwardSet[r.Forward] || !text(r.ID, 512, true) || !text(r.Label, 512, false) || ids[r.ID] || emails[r.Address] {
+			return nil, ErrDirectory
+		}
+		ids[r.ID] = true
+		emails[r.Address] = true
+		out[i] = r
+	}
+	return out, nil
+}
+
 // ValidateDirectory repeats the adapter's essential identity checks at the
 // domain boundary. A zero value or an empty/malformed row is never evidence of
 // remote absence. A genuinely complete empty array is valid evidence.
@@ -32,37 +71,16 @@ func ValidateDirectory(directory Directory, subject, forward string) (Directory,
 			return Directory{}, ErrDirectory
 		}
 	}
-	if len(directory.ForwardAddresses) == 0 {
-		return Directory{}, ErrDirectory
+	forwardSet, err := directoryForwardSet(directory, selected)
+	if err != nil {
+		return Directory{}, err
 	}
-	forwardSet := map[string]bool{}
-	for _, v := range directory.ForwardAddresses {
-		n, e := NormalizeAddress(v)
-		if e != nil || forwardSet[n] {
-			return Directory{}, ErrDirectory
-		}
-		forwardSet[n] = true
+	entries, err := validateDirectoryEntries(directory.Entries, forwardSet)
+	if err != nil {
+		return Directory{}, err
 	}
-	if selected != "" && !forwardSet[selected] {
-		return Directory{}, ErrDirectory
-	}
-	ids := map[string]bool{}
-	emails := map[string]bool{}
 	out := directory
-	out.Entries = make([]RemoteAddress, len(directory.Entries))
-	for i, r := range directory.Entries {
-		r.Address, err = NormalizeAddress(r.Address)
-		if err != nil {
-			return Directory{}, ErrDirectory
-		}
-		r.Forward, err = NormalizeAddress(r.Forward)
-		if err != nil || !forwardSet[r.Forward] || !text(r.ID, 512, true) || !text(r.Label, 512, false) || ids[r.ID] || emails[r.Address] {
-			return Directory{}, ErrDirectory
-		}
-		ids[r.ID] = true
-		emails[r.Address] = true
-		out.Entries[i] = r
-	}
+	out.Entries = entries
 	out.SelectedForward = selected
 	return out, nil
 }
@@ -113,114 +131,119 @@ func (s *Service) ReconcileDirectory(ctx context.Context, sourceID, revision int
 	}
 	return out, commit(tx)
 }
-func (s *Service) reconcile(ctx context.Context, tx *sql.Tx, issue Issuer, src source, directory Directory, ownerKey, profile string) (Reconciliation, error) {
-	var out Reconciliation
-	forward, err := expectedForward(src)
+
+// lockSourceAddresses locks this source's existing rows in the same ID
+// order as batch grouping.
+func lockSourceAddresses(ctx context.Context, tx *sql.Tx, sourceID int64) error {
+	locked, err := tx.QueryContext(ctx, `SELECT id FROM space.private_addresses WHERE source_id=$1 ORDER BY id FOR UPDATE`, sourceID)
 	if err != nil {
-		return out, ErrDirectory
-	}
-	seenID := map[string]bool{}
-	seenEmail := map[string]bool{}
-	now := s.clock()
-	// Lock this source's existing rows in the same ID order as batch grouping.
-	locked, err := tx.QueryContext(ctx, `SELECT id FROM space.private_addresses WHERE source_id=$1 ORDER BY id FOR UPDATE`, src.ID)
-	if err != nil {
-		return Reconciliation{}, err
+		return err
 	}
 	for locked.Next() {
 		var id int64
 		if err = locked.Scan(&id); err != nil {
 			locked.Close()
-			return Reconciliation{}, err
+			return err
 		}
 	}
 	err = locked.Err()
 	locked.Close()
+	return err
+}
+
+type reconcileState struct {
+	out       Reconciliation
+	seenID    map[string]bool
+	seenEmail map[string]bool
+	occupied  int64
+	now       int64
+	forward   string
+}
+
+// importDirectoryEntry handles a remote entry with no live local row. A
+// directory refresh has no authority to undo a local purge, and an
+// unknown creation already owns its exact candidate: neither may be
+// issued a second bundle under a different label, group or owner.
+func (s *Service) importDirectoryEntry(ctx context.Context, tx *sql.Tx, issue Issuer, src source, r RemoteAddress, ownerKey, profile string, state *reconcileState) error {
+	var tombstone bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM space.private_addresses WHERE source_id=$1 AND normalized_email=$2 AND deleted_at IS NOT NULL)`, src.ID, r.Address).Scan(&tombstone); err != nil {
+		return err
+	}
+	if tombstone {
+		state.out.Conflicts++
+		return nil
+	}
+	var pending bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM space.address_operations WHERE source_id=$1 AND kind='create' AND candidate_email=$2 AND state NOT IN ('confirmed','failed'))`, src.ID, r.Address).Scan(&pending); err != nil {
+		return err
+	}
+	if pending {
+		state.out.Pending++
+		return nil
+	}
+	enabled := r.Active && (s.LocalAppleCapacity == 0 || state.occupied < s.LocalAppleCapacity)
+	if _, err := s.insert(ctx, tx, issue, src, CreateInput{Address: r.Address, Label: strings.TrimSpace(r.Label), Enabled: enabled, CredentialProfile: profile, OwnerKey: ownerKey}, "apple", &r); err != nil {
+		return err
+	}
+	state.out.Imported++
+	if enabled {
+		state.occupied++
+	}
+	return nil
+}
+
+func (s *Service) reconcileEntry(ctx context.Context, tx *sql.Tx, issue Issuer, src source, r RemoteAddress, ownerKey, profile string, state *reconcileState) error {
+	state.seenID[r.ID] = true
+	state.seenEmail[r.Address] = true
+	if r.Active {
+		state.out.Active++
+	} else {
+		state.out.Inactive++
+	}
+	if r.Forward != state.forward {
+		state.out.SkippedForward++
+		return nil
+	}
+	a, err := scan(tx.QueryRowContext(ctx, `SELECT `+columns+` FROM space.private_addresses a WHERE a.normalized_email=$1 AND a.deleted_at IS NULL`, r.Address))
+	if err == ErrNotFound {
+		return s.importDirectoryEntry(ctx, tx, issue, src, r, ownerKey, profile, state)
+	}
 	if err != nil {
-		return Reconciliation{}, err
+		return err
 	}
-	occupied, err := occupiedCapacity(ctx, tx, src.ID, "")
-	if err != nil {
-		return Reconciliation{}, err
+	if a.SourceID != src.ID || a.Kind != "apple" || a.DeletedAt != nil || a.ProviderID != nil && *a.ProviderID != r.ID || a.ProviderOwner != nil && *a.ProviderOwner != src.Subject {
+		state.out.Conflicts++
+		return nil
 	}
-	for _, r := range directory.Entries {
-		seenID[r.ID] = true
-		seenEmail[r.Address] = true
-		if r.Active {
-			out.Active++
-		} else {
-			out.Inactive++
-		}
-		if r.Forward != forward {
-			out.SkippedForward++
-			continue
-		}
-		a, err := scan(tx.QueryRowContext(ctx, `SELECT `+columns+` FROM space.private_addresses a WHERE a.normalized_email=$1 AND a.deleted_at IS NULL`, r.Address))
-		if err == ErrNotFound {
-			// A directory refresh has no authority to undo a local purge. Only
-			// a later explicit command may create a fresh address identity.
-			var tombstone bool
-			if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM space.private_addresses WHERE source_id=$1 AND normalized_email=$2 AND deleted_at IS NOT NULL)`, src.ID, r.Address).Scan(&tombstone); err != nil {
-				return Reconciliation{}, err
-			}
-			if tombstone {
-				out.Conflicts++
-				continue
-			}
-			// An unknown creation already owns this exact candidate and its
-			// credential delivery. A directory refresh must not issue a second
-			// bundle under a different label, group or management owner.
-			var pending bool
-			if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM space.address_operations WHERE source_id=$1 AND kind='create' AND candidate_email=$2 AND state NOT IN ('confirmed','failed'))`, src.ID, r.Address).Scan(&pending); err != nil {
-				return Reconciliation{}, err
-			}
-			if pending {
-				out.Pending++
-				continue
-			}
-			enabled := r.Active && (s.LocalAppleCapacity == 0 || occupied < s.LocalAppleCapacity)
-			_, err = s.insert(ctx, tx, issue, src, CreateInput{Address: r.Address, Label: strings.TrimSpace(r.Label), Enabled: enabled, CredentialProfile: profile, OwnerKey: ownerKey}, "apple", &r)
-			if err != nil {
-				return Reconciliation{}, err
-			}
-			out.Imported++
-			if enabled {
-				occupied++
-			}
-			continue
-		}
-		if err != nil {
-			return Reconciliation{}, err
-		}
-		if a.SourceID != src.ID || a.Kind != "apple" || a.DeletedAt != nil || a.ProviderID != nil && *a.ProviderID != r.ID || a.ProviderOwner != nil && *a.ProviderOwner != src.Subject {
-			out.Conflicts++
-			continue
-		}
-		// Reappearance removes the archival notice but never restores enabled.
-		rediscovered := a.Lifecycle == "archived"
-		_, err = tx.ExecContext(ctx, `UPDATE space.private_addresses SET provider_address_id=$2,provider_owner=$3,provider_active=$4,forwarding_email=$5,lifecycle=CASE WHEN lifecycle='archived' THEN 'confirmed' ELSE lifecycle END,archived_at=NULL,archive_reason=NULL,enabled=CASE WHEN lifecycle='archived' THEN false ELSE enabled END,revision=revision+1,updated_at=greatest(updated_at+1,$6) WHERE id=$1`, a.ID, r.ID, src.Subject, r.Active, r.Forward, now)
-		if err != nil {
-			return Reconciliation{}, err
-		}
-		out.Existing++
-		if rediscovered {
-			out.Rediscovered++
-		}
+	// Reappearance removes the archival notice but never restores enabled.
+	rediscovered := a.Lifecycle == "archived"
+	if _, err = tx.ExecContext(ctx, `UPDATE space.private_addresses SET provider_address_id=$2,provider_owner=$3,provider_active=$4,forwarding_email=$5,lifecycle=CASE WHEN lifecycle='archived' THEN 'confirmed' ELSE lifecycle END,archived_at=NULL,archive_reason=NULL,enabled=CASE WHEN lifecycle='archived' THEN false ELSE enabled END,revision=revision+1,updated_at=greatest(updated_at+1,$6) WHERE id=$1`, a.ID, r.ID, src.Subject, r.Active, r.Forward, state.now); err != nil {
+		return err
 	}
+	state.out.Existing++
+	if rediscovered {
+		state.out.Rediscovered++
+	}
+	return nil
+}
+
+// archiveMissingAddresses archives local apple addresses absent from the
+// complete directory. Metadata only; retained history stays readable.
+func archiveMissingAddresses(ctx context.Context, tx *sql.Tx, src source, state *reconcileState) error {
 	rows, err := tx.QueryContext(ctx, metadataQuery(` FROM space.private_addresses a WHERE a.source_id=$1 AND a.kind='apple' AND a.lifecycle NOT IN ('pending','deletion_pending') AND a.deleted_at IS NULL`), src.ID)
 	if err != nil {
-		return Reconciliation{}, err
+		return err
 	}
 	missing := []int64{}
 	for rows.Next() {
 		a, e := scan(rows)
 		if e != nil {
 			rows.Close()
-			return Reconciliation{}, e
+			return e
 		}
-		present := seenEmail[strings.ToLower(a.Address)]
+		present := state.seenEmail[strings.ToLower(a.Address)]
 		if a.ProviderID != nil {
-			present = present || seenID[*a.ProviderID]
+			present = present || state.seenID[*a.ProviderID]
 		}
 		if !present && a.Lifecycle != "archived" {
 			missing = append(missing, a.ID)
@@ -229,14 +252,40 @@ func (s *Service) reconcile(ctx context.Context, tx *sql.Tx, issue Issuer, src s
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return Reconciliation{}, err
+		return err
 	}
 	for _, id := range missing {
-		_, err = tx.ExecContext(ctx, `UPDATE space.private_addresses SET lifecycle='archived',enabled=false,archived_at=coalesce(archived_at,$2),archive_reason='remote_missing',provider_active=false,revision=revision+1,updated_at=greatest(updated_at+1,$2) WHERE id=$1`, id, now)
-		if err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE space.private_addresses SET lifecycle='archived',enabled=false,archived_at=coalesce(archived_at,$2),archive_reason='remote_missing',provider_active=false,revision=revision+1,updated_at=greatest(updated_at+1,$2) WHERE id=$1`, id, state.now); err != nil {
+			return err
+		}
+		state.out.Archived++
+	}
+	return nil
+}
+
+func (s *Service) reconcile(ctx context.Context, tx *sql.Tx, issue Issuer, src source, directory Directory, ownerKey, profile string) (Reconciliation, error) {
+	forward, err := expectedForward(src)
+	if err != nil {
+		return Reconciliation{}, ErrDirectory
+	}
+	state := &reconcileState{
+		seenID: map[string]bool{}, seenEmail: map[string]bool{},
+		now: s.clock(), forward: forward,
+	}
+	if err = lockSourceAddresses(ctx, tx, src.ID); err != nil {
+		return Reconciliation{}, err
+	}
+	state.occupied, err = occupiedCapacity(ctx, tx, src.ID, "")
+	if err != nil {
+		return Reconciliation{}, err
+	}
+	for _, r := range directory.Entries {
+		if err = s.reconcileEntry(ctx, tx, issue, src, r, ownerKey, profile, state); err != nil {
 			return Reconciliation{}, err
 		}
-		out.Archived++
 	}
-	return out, nil
+	if err = archiveMissingAddresses(ctx, tx, src, state); err != nil {
+		return Reconciliation{}, err
+	}
+	return state.out, nil
 }

@@ -67,48 +67,57 @@ func (a *ManagementCredentialExports) fail(w http.ResponseWriter, r *http.Reques
 	}
 	WriteProblem(w, 500, currentMeta(w), internalProblem())
 }
-func (a *ManagementCredentialExports) export(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		Kind        string              `json:"kind"`
-		Format      string              `json:"format"`
-		Filter      *addressFilterInput `json:"filter"`
-		SelectedIDs []string            `json:"selected_ids"`
-		CopyFormat  bool                `json:"copy_format"`
+
+type credentialExportInput struct {
+	Kind        string              `json:"kind"`
+	Format      string              `json:"format"`
+	Filter      *addressFilterInput `json:"filter"`
+	SelectedIDs []string            `json:"selected_ids"`
+	CopyFormat  bool                `json:"copy_format"`
+}
+
+// parseCredentialExportSelection validates kind/format and the exactly-one
+// selection rule, returning the filter (filter mode) or explicit IDs
+// (selection mode). Error identities match the inline validation exactly.
+func parseCredentialExportSelection(input credentialExportInput) (*addresses.Filter, []int64, string, error) {
+	if input.Kind != "api_key" && input.Kind != "mailbox" || input.Format != "jsonl" && input.Format != "csv" || (input.Filter == nil) == (input.SelectedIDs == nil) {
+		return nil, nil, "", addressauth.ErrInvalid
 	}
+	if input.Filter != nil {
+		filter, e := input.Filter.filter()
+		if e != nil {
+			return nil, nil, "", e
+		}
+		return &filter, nil, "filter", nil
+	}
+	var ids []int64
+	var e error
+	if len(input.SelectedIDs) < 1 || len(input.SelectedIDs) > addresses.MaximumLimit {
+		e = addresses.ErrInvalid
+	}
+	for _, raw := range input.SelectedIDs {
+		id, ok := positiveDecimal(raw)
+		if !ok {
+			e = addresses.ErrInvalid
+			break
+		}
+		ids = append(ids, id)
+	}
+	if e != nil {
+		return nil, nil, "", e
+	}
+	return nil, ids, "selection", nil
+}
+
+func (a *ManagementCredentialExports) export(w http.ResponseWriter, r *http.Request) {
+	var input credentialExportInput
 	if !addressBody(w, r, &input) {
 		return
 	}
-	if input.Kind != "api_key" && input.Kind != "mailbox" || input.Format != "jsonl" && input.Format != "csv" || (input.Filter == nil) == (input.SelectedIDs == nil) {
-		a.fail(w, r, addressauth.ErrInvalid)
-		return
-	}
-	var filter addresses.Filter
-	var ids []int64
-	var e error
-	if input.Filter != nil {
-		filter, e = input.Filter.filter()
-	} else {
-		if len(input.SelectedIDs) < 1 || len(input.SelectedIDs) > addresses.MaximumLimit {
-			e = addresses.ErrInvalid
-		}
-		for _, raw := range input.SelectedIDs {
-			id, ok := positiveDecimal(raw)
-			if !ok {
-				e = addresses.ErrInvalid
-				break
-			}
-			ids = append(ids, id)
-		}
-	}
+	selectedFilter, ids, selectionMode, e := parseCredentialExportSelection(input)
 	if e != nil {
 		a.fail(w, r, e)
 		return
-	}
-	var selectedFilter *addresses.Filter
-	selectionMode := "selection"
-	if input.Filter != nil {
-		selectedFilter = &filter
-		selectionMode = "filter"
 	}
 	selection, e := a.addresses.CredentialExportSelection(selectedFilter, ids)
 	if input.CopyFormat {
@@ -137,21 +146,10 @@ func (a *ManagementCredentialExports) export(w http.ResponseWriter, r *http.Requ
 	}
 	audit := addressauth.ExportAudit{Kind: input.Kind, Format: input.Format, Selection: selectionMode, SessionEpoch: session.Epoch()}
 	recordAudit := func(stage, outcome, reason string, count uint64, detached bool) error {
-		ctx := r.Context()
-		if detached {
-			ctx = context.WithoutCancel(ctx)
-		}
-		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		value := audit
-		value.Stage = stage
-		value.Outcome = outcome
-		value.Reason = reason
-		value.Count = count
-		return scope.RecordExportAudit(ctx, value)
+		return recordCredentialExportAudit(r.Context(), scope, audit, stage, outcome, reason, count, detached)
 	}
 	warn := func(code string, count uint64) {
-		slog.WarnContext(r.Context(), "credential_export", "component", "credential_export", "request_id", currentMeta(w).RequestID, "reason_code", code, "stored", strconv.FormatUint(count, 10))
+		warnCredentialExport(w, r, code, count)
 	}
 	// These are phase facts for the canonical streaming representation. The
 	// first audit means authorized, not all material prepared or delivered. The
@@ -160,78 +158,31 @@ func (a *ManagementCredentialExports) export(w http.ResponseWriter, r *http.Requ
 		a.fail(w, r, e)
 		return
 	}
-	started := false
-	var output *csv.Writer
-	start := func() error {
-		if started {
-			return nil
-		}
-		started = true
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Space-Credential-Export", "1")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="address-credentials.%s"`, input.Format))
-		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
-		if input.Format == "csv" {
-			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-			output = csv.NewWriter(w)
-			return output.Write([]string{"credential_record_json"})
-		}
-		return nil
-	}
-	write := func(record credentialExportRecord) error {
-		if e := start(); e != nil {
-			return e
-		}
-		if output == nil {
-			return json.NewEncoder(w).Encode(record)
-		}
-		data, e := json.Marshal(record)
-		if e != nil {
-			return e
-		}
-		if e = output.Write([]string{string(data)}); e != nil {
-			return e
-		}
-		output.Flush()
-		return output.Error()
-	}
+	stream := &credentialExportStream{w: w, format: input.Format}
+	started := func() bool { return stream.started }
+	write := stream.write
 	writeFailed := false
 	export := scope.Export
 	if input.CopyFormat {
 		export = scope.ExportForCopy
 	}
 	count, e := export(r.Context(), input.Kind, selection, func(item addressauth.ExportCredential) error {
-		record := credentialExportRecord{Type: "credential", Version: 1, Kind: input.Kind, AddressID: decimal(item.AddressID), SourceID: decimal(item.SourceID), Address: item.Address, Generation: decimal(item.Generation), API: item.API, Bundle: item.Bundle}
-		if input.CopyFormat && input.Kind == "api_key" {
-			otp, err := a.authority.CompatibilityOTPToken(item.AddressID, item.API.Key)
-			if err != nil {
-				return err
-			}
-			recent, err := a.authority.CompatibilityRecentToken(item.AddressID, item.API.Key)
-			if err != nil {
-				return err
-			}
-			base := "/api/v1/otp?token=" + url.QueryEscape(otp)
-			record.Links = &credentialCopyLinks{OTP: base + "&latest_only=true&otp_only=true", Recent: "/api/v1/mail/recent?api_key=" + url.QueryEscape(recent), Raw: base + "&raw_mail=true&latest_only=false"}
+		record, err := a.credentialExportRecordFor(item, input)
+		if err != nil {
+			return err
 		}
-		err := write(record)
+		err = write(record)
 		if err != nil {
 			writeFailed = true
 		}
 		return err
 	})
 	if e != nil {
-		reason := "material_unavailable"
-		if writeFailed {
-			reason = "stream_write_failed"
-		} else if errors.Is(e, context.Canceled) || errors.Is(e, context.DeadlineExceeded) {
-			reason = "cancelled"
-		}
+		reason := credentialExportFailureReason(writeFailed, e)
 		if auditErr := recordAudit("failed", "failure", reason, count, true); auditErr != nil {
 			warn("export_audit_unconfirmed", count)
 		}
-		if started {
+		if started() {
 			warn(reason, count)
 			panic(http.ErrAbortHandler)
 		}
@@ -240,7 +191,7 @@ func (a *ManagementCredentialExports) export(w http.ResponseWriter, r *http.Requ
 	}
 	if e = recordAudit("prepared", "success", "", count, false); e != nil {
 		warn("export_audit_unconfirmed", count)
-		if started {
+		if started() {
 			panic(http.ErrAbortHandler)
 		}
 		a.fail(w, r, e)
@@ -257,4 +208,103 @@ func (a *ManagementCredentialExports) export(w http.ResponseWriter, r *http.Requ
 		warn("stream_flush_failed", count)
 		panic(http.ErrAbortHandler)
 	}
+}
+
+// recordCredentialExportAudit writes one export phase fact with a bounded
+// timeout; detached phases survive client cancellation. It records counts
+// and reason codes only, never credential material.
+func recordCredentialExportAudit(ctx context.Context, scope *addressauth.RevealScope, audit addressauth.ExportAudit, stage, outcome, reason string, count uint64, detached bool) error {
+	if detached {
+		ctx = context.WithoutCancel(ctx)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	value := audit
+	value.Stage = stage
+	value.Outcome = outcome
+	value.Reason = reason
+	value.Count = count
+	return scope.RecordExportAudit(ctx, value)
+}
+
+// warnCredentialExport logs a fixed reason code and stored count only.
+func warnCredentialExport(w http.ResponseWriter, r *http.Request, code string, count uint64) {
+	slog.WarnContext(r.Context(), "credential_export", "component", "credential_export", "request_id", currentMeta(w).RequestID, "reason_code", code, "stored", strconv.FormatUint(count, 10))
+}
+
+// credentialExportStream lazily starts the download response on first write
+// so pre-stream failures can still return a problem response.
+type credentialExportStream struct {
+	w       http.ResponseWriter
+	format  string
+	started bool
+	output  *csv.Writer
+}
+
+func (s *credentialExportStream) start() error {
+	if s.started {
+		return nil
+	}
+	s.started = true
+	s.w.Header().Set("Cache-Control", "no-store")
+	s.w.Header().Set("X-Content-Type-Options", "nosniff")
+	s.w.Header().Set("X-Space-Credential-Export", "1")
+	s.w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="address-credentials.%s"`, s.format))
+	s.w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	if s.format == "csv" {
+		s.w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		s.output = csv.NewWriter(s.w)
+		return s.output.Write([]string{"credential_record_json"})
+	}
+	return nil
+}
+
+func (s *credentialExportStream) write(record credentialExportRecord) error {
+	if e := s.start(); e != nil {
+		return e
+	}
+	if s.output == nil {
+		return json.NewEncoder(s.w).Encode(record)
+	}
+	data, e := json.Marshal(record)
+	if e != nil {
+		return e
+	}
+	if e = s.output.Write([]string{string(data)}); e != nil {
+		return e
+	}
+	s.output.Flush()
+	return s.output.Error()
+}
+
+// credentialExportRecordFor builds one export record; copy-format api_key
+// records additionally carry the compatibility links derived from the key.
+func (a *ManagementCredentialExports) credentialExportRecordFor(item addressauth.ExportCredential, input credentialExportInput) (credentialExportRecord, error) {
+	record := credentialExportRecord{Type: "credential", Version: 1, Kind: input.Kind, AddressID: decimal(item.AddressID), SourceID: decimal(item.SourceID), Address: item.Address, Generation: decimal(item.Generation), API: item.API, Bundle: item.Bundle}
+	if input.CopyFormat && input.Kind == "api_key" {
+		otp, err := a.authority.CompatibilityOTPToken(item.AddressID, item.API.Key)
+		if err != nil {
+			return credentialExportRecord{}, err
+		}
+		recent, err := a.authority.CompatibilityRecentToken(item.AddressID, item.API.Key)
+		if err != nil {
+			return credentialExportRecord{}, err
+		}
+		base := "/api/v1/otp?token=" + url.QueryEscape(otp)
+		record.Links = &credentialCopyLinks{OTP: base + "&latest_only=true&otp_only=true", Recent: "/api/v1/mail/recent?api_key=" + url.QueryEscape(recent), Raw: base + "&raw_mail=true&latest_only=false"}
+	}
+	return record, nil
+}
+
+// credentialExportFailureReason classifies a failed export for the audit
+// fact: stream write failures outrank cancellation, which outranks the
+// default material-unavailable reason.
+func credentialExportFailureReason(writeFailed bool, e error) string {
+	if writeFailed {
+		return "stream_write_failed"
+	}
+	if errors.Is(e, context.Canceled) || errors.Is(e, context.DeadlineExceeded) {
+		return "cancelled"
+	}
+	return "material_unavailable"
 }

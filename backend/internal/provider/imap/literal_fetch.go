@@ -179,66 +179,84 @@ func (e *fetchExpectation) unilateral(msg *imapclient.FetchMessageData) {
 			e.capturePanic(value)
 		}
 	}()
-	var scratch *literalScratch
+	late := &lateLiteral{e: e}
 	defer func() {
-		if scratch != nil {
-			if err := scratch.close(); err != nil {
+		if late.scratch != nil {
+			if err := late.scratch.close(); err != nil {
 				e.fail(err)
 			}
 		}
 	}()
-	var uid uint32
-	var size int64
-	bodySeen := false
-	complete := walkFetchMessage(msg, func(item imapclient.FetchItemData, literal *wireLiteral) {
-		switch item := item.(type) {
-		case imapclient.FetchItemDataUID:
-			if uid != 0 {
-				e.fail(ErrDuplicateUID)
-			}
-			uid = uint32(item.UID)
-		case imapclient.FetchItemDataBodySection:
-			if e.err != nil {
-				return
-			}
-			if uid != 0 {
-				if e.uids[uid] {
-					e.fail(ErrDuplicateUID)
-				} else {
-					e.fail(ErrUnexpectedUID)
-				}
-				return
-			}
-			if bodySeen {
-				e.fail(ErrDuplicateUID)
-				return
-			}
-			bodySeen = true
-			if !e.valid(item) {
-				return
-			}
-			var err error
-			scratch, err = e.p.newScratch()
-			if err != nil {
-				e.fail(err)
-				return
-			}
-			size = item.Literal.Size()
-			if _, err = io.CopyN(scratch.file, checkedReader{ctx: e.ctx, s: e.s, r: literal}, size); err != nil {
-				e.fail(err)
-			}
-		case imapclient.FetchItemDataBinarySection:
-			e.fail(ErrIncomplete)
-		}
-	}, e.fail, e.capturePanic)
-	if !complete || !bodySeen || e.err != nil {
+	complete := walkFetchMessage(msg, late.visit, e.fail, e.capturePanic)
+	scratch := late.scratch
+	if !complete || !late.bodySeen || e.err != nil {
 		return
 	} // flags-only unsolicited messages are valid
 	if _, err := scratch.file.Seek(0, io.SeekStart); err != nil {
 		e.fail(ErrScratchIO)
 		return
 	}
-	e.deliver(uid, scratch.file, size)
+	e.deliver(late.uid, scratch.file, late.size)
+}
+
+// lateLiteral accumulates one unilateral FETCH message whose body section
+// may precede its UID; the literal is spooled to bounded scratch storage.
+type lateLiteral struct {
+	e        *fetchExpectation
+	uid      uint32
+	size     int64
+	bodySeen bool
+	scratch  *literalScratch
+}
+
+func (late *lateLiteral) visit(item imapclient.FetchItemData, literal *wireLiteral) {
+	e := late.e
+	switch item := item.(type) {
+	case imapclient.FetchItemDataUID:
+		if late.uid != 0 {
+			e.fail(ErrDuplicateUID)
+		}
+		late.uid = uint32(item.UID)
+	case imapclient.FetchItemDataBodySection:
+		late.body(item, literal)
+	case imapclient.FetchItemDataBinarySection:
+		e.fail(ErrIncomplete)
+	}
+}
+
+func (late *lateLiteral) body(item imapclient.FetchItemDataBodySection, literal *wireLiteral) {
+	e := late.e
+	if e.err != nil {
+		return
+	}
+	if late.uid != 0 {
+		// UID already known on the unilateral path means this literal was
+		// not routed through the owning FetchCommand: never accept it here.
+		if e.uids[late.uid] {
+			e.fail(ErrDuplicateUID)
+		} else {
+			e.fail(ErrUnexpectedUID)
+		}
+		return
+	}
+	if late.bodySeen {
+		e.fail(ErrDuplicateUID)
+		return
+	}
+	late.bodySeen = true
+	if !e.valid(item) {
+		return
+	}
+	scratch, err := e.p.newScratch()
+	if err != nil {
+		e.fail(err)
+		return
+	}
+	late.scratch = scratch
+	late.size = item.Literal.Size()
+	if _, err = io.CopyN(scratch.file, checkedReader{ctx: e.ctx, s: e.s, r: literal}, late.size); err != nil {
+		e.fail(err)
+	}
 }
 
 func (l *Lease) fetchLiterals(ctx context.Context, uids []uint32, section *protocol.FetchItemBodySection, limit int64, consume func(uint32, io.Reader, int64) error) error {
@@ -265,6 +283,13 @@ func (l *Lease) fetchLiterals(ctx context.Context, uids []uint32, section *proto
 	}
 	// A late-UID handler may still be consuming after the decoder parsed OK.
 	// Joining its delivery lock also joins its cleanup and captured panic.
+	return l.concludeFetch(e, uids, complete, commandErr)
+}
+
+// concludeFetch joins any late-UID handler, discards the session on any
+// incompleteness, and reports the first failure in panic, expectation,
+// command, then missing-UID order.
+func (l *Lease) concludeFetch(e *fetchExpectation, uids []uint32, complete bool, commandErr error) error {
 	e.mu.Lock()
 	resultErr, panicValue := e.err, e.panicValue
 	var missing []uint32

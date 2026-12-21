@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -41,6 +42,7 @@ import (
 	"icloudspace/internal/seenworker"
 	"icloudspace/internal/sourceguard"
 	"icloudspace/internal/syncengine"
+	"icloudspace/internal/vault"
 )
 
 type Assembly struct {
@@ -95,57 +97,112 @@ func New(ctx context.Context, db *sql.DB, process installation.Process) (app *As
 			owned.Close()
 		}
 	}()
-	app.Logs, err = operationlog.New(ctx, db, settings.ID, operationlog.Options{Output: os.Stdout})
-	if err != nil {
+	// Composition phases run in the original wiring order; any failure
+	// returns immediately and the deferred Close releases partial owners.
+	build := &assemblyBuild{app: app, db: db, process: process, box: box, settings: settings, budgets: budgets}
+	if err = build.buildCore(ctx); err != nil {
 		return nil, err
 	}
-	logger := slog.New(app.Logs.Ring().Handler())
-	app.Slots, err = rounds.NewSlots(app.Registry, settings.SyncConcurrency)
-	if err != nil {
+	if err = build.buildAccounts(ctx); err != nil {
 		return nil, err
 	}
-	proxy, err := process.ProxyURL()
-	if err != nil {
+	if err = build.buildSync(ctx); err != nil {
 		return nil, err
 	}
-	route, err := networkroute.New(proxy, networkroute.Options{})
-	if err != nil {
+	if err = build.buildMail(ctx); err != nil {
 		return nil, err
 	}
-	archiveBytes, err := archiveReadBudget(ctx, db, budgets.IncomingMessageBytes)
-	if err != nil {
+	if err = build.buildWorkersAndUI(ctx); err != nil {
 		return nil, err
 	}
-	app.files, err = blobstore.Open(process.BlobDirectory, blobstore.Options{MaxBytes: archiveBytes})
+	return app, nil
+}
+
+// assemblyBuild carries the composition root's shared locals across wiring
+// phases. It is construction state only and is discarded after New returns.
+type assemblyBuild struct {
+	app          *Assembly
+	db           *sql.DB
+	process      installation.Process
+	box          *vault.Vault
+	settings     installation.Settings
+	budgets      installation.Budgets
+	proxy        *url.URL
+	route        *networkroute.Dialer
+	archiveBytes int64
+	logger       *slog.Logger
+}
+
+// draftAccountEligible binds draft credentials to the exact Apple principal:
+// direct kind, matching revision, Apple ID (case-insensitive) and DSID.
+func draftAccountEligible(account accounts.Revealed, mailbox applemail.AppleMailbox) bool {
+	return account.Source.Kind == accounts.AppleDirect && account.Source.Apple != nil &&
+		account.Source.Apple.Revision == mailbox.PrincipalRevision &&
+		strings.EqualFold(account.Source.Apple.AppleID, mailbox.AppleID) &&
+		account.Source.Apple.DSID != nil && *account.Source.Apple.DSID == mailbox.DSID
+}
+
+// buildCore wires logging, sync slots, the network route and blob store.
+func (b *assemblyBuild) buildCore(ctx context.Context) error {
+	var err error
+	b.app.Logs, err = operationlog.New(ctx, b.db, b.settings.ID, operationlog.Options{Output: os.Stdout})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	app.Accounts, err = accounts.NewWithSourceChangeFence(ctx, db, settings.ID, box, app.Registry, nil, accounts.SourceChangeFence{
+	b.logger = slog.New(b.app.Logs.Ring().Handler())
+	b.app.Slots, err = rounds.NewSlots(b.app.Registry, b.settings.SyncConcurrency)
+	if err != nil {
+		return err
+	}
+	b.proxy, err = b.process.ProxyURL()
+	if err != nil {
+		return err
+	}
+	b.route, err = networkroute.New(b.proxy, networkroute.Options{})
+	if err != nil {
+		return err
+	}
+	b.archiveBytes, err = archiveReadBudget(ctx, b.db, b.budgets.IncomingMessageBytes)
+	if err != nil {
+		return err
+	}
+	b.app.files, err = blobstore.Open(b.process.BlobDirectory, blobstore.Options{MaxBytes: b.archiveBytes})
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// buildAccounts wires account/authority owners and the IMAP pool, in
+// dependency order: Accounts' source-change fence resolves Authority lazily.
+func (b *assemblyBuild) buildAccounts(ctx context.Context) error {
+	var err error
+	b.app.Accounts, err = accounts.NewWithSourceChangeFence(ctx, b.db, b.settings.ID, b.box, b.app.Registry, nil, accounts.SourceChangeFence{
 		Begin: func(ctx context.Context, g *sourceguard.Lease) (accounts.SourceChangeScope, error) {
-			return app.Authority.BeginSourceChange(ctx, g)
+			return b.app.Authority.BeginSourceChange(ctx, g)
 		},
 		Resolve: func(ctx context.Context, g *sourceguard.Lease) error {
-			return app.Authority.ResolveSourceChange(ctx, g)
+			return b.app.Authority.ResolveSourceChange(ctx, g)
 		},
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	app.Authority, err = addressauth.NewAuthority(ctx, db, settings.ID, box, app.Registry, nil)
+	b.app.Authority, err = addressauth.NewAuthority(ctx, b.db, b.settings.ID, b.box, b.app.Registry, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	app.LocalCleanup, err = localcleanup.New(ctx, db, settings.ID, app.files, app.Registry, localcleanup.Options{
+	b.app.LocalCleanup, err = localcleanup.New(ctx, b.db, b.settings.ID, b.app.files, b.app.Registry, localcleanup.Options{
 		BeginFence: func(ctx context.Context, g *sourceguard.Lease) (localcleanup.Fence, error) {
-			return app.Authority.BeginSourceChange(ctx, g)
+			return b.app.Authority.BeginSourceChange(ctx, g)
 		},
-		ResolveFence: app.Authority.ResolveSourceChange,
+		ResolveFence: b.app.Authority.ResolveSourceChange,
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	app.Addresses, err = addresses.New(ctx, db, settings.ID, app.Registry, func(ctx context.Context) (addresses.IssueScope, error) {
-		scope, err := app.Authority.BeginIssue(ctx)
+	b.app.Addresses, err = addresses.New(ctx, b.db, b.settings.ID, b.app.Registry, func(ctx context.Context) (addresses.IssueScope, error) {
+		scope, err := b.app.Authority.BeginIssue(ctx)
 		if err != nil {
 			return addresses.IssueScope{}, err
 		}
@@ -154,116 +211,135 @@ func New(ctx context.Context, db *sql.DB, process installation.Process) (app *As
 		}}, nil
 	}, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	app.Addresses.LocalAppleCapacity = 750
-	registrationHash, err := process.ExternalRegistrationKeyHash()
+	b.app.Addresses.LocalAppleCapacity = 750
+	registrationHash, err := b.process.ExternalRegistrationKeyHash()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	app.ExternalRegistrations, err = externalregistration.New(ctx, externalregistration.Config{DB: db, InstallationID: settings.ID, Addresses: app.Addresses, Authority: app.Authority, Guards: app.Registry, TokenHash: registrationHash})
+	b.app.ExternalRegistrations, err = externalregistration.New(ctx, externalregistration.Config{DB: b.db, InstallationID: b.settings.ID, Addresses: b.app.Addresses, Authority: b.app.Authority, Guards: b.app.Registry, TokenHash: registrationHash})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	app.ProviderSessions, err = providersession.New(ctx, db, providersession.Config{InstallationID: settings.ID, Registry: app.Registry, Vault: box, Options: func(providersession.Scope) apple.Options { return apple.Options{ProxyURL: proxy} }})
+	b.app.ProviderSessions, err = providersession.New(ctx, b.db, providersession.Config{InstallationID: b.settings.ID, Registry: b.app.Registry, Vault: b.box, Options: func(providersession.Scope) apple.Options { return apple.Options{ProxyURL: b.proxy} }})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	app.pool, err = upstream.NewPool(upstream.Config{MaxIdle: settings.SyncConcurrency, DialContext: route.DialContext, ConnectTimeout: budgets.IMAPDial, TLSHandshakeTimeout: budgets.IMAPTLSHandshake, CommandTimeout: budgets.SyncSegment})
+	b.app.pool, err = upstream.NewPool(upstream.Config{MaxIdle: b.settings.SyncConcurrency, DialContext: b.route.DialContext, ConnectTimeout: b.budgets.IMAPDial, TLSHandshakeTimeout: b.budgets.IMAPTLSHandshake, CommandTimeout: b.budgets.SyncSegment})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	intakeRepo := intake.NewRepository(db, app.Registry)
-	pipeline := intake.New(app.Registry, intakeRepo, app.files, app.pool)
-	if err = pipeline.ConfigureLimits(budgets.IncomingMessageBytes, budgets.BodyBytes); err != nil {
-		return nil, err
+	return nil
+}
+
+// buildSync wires intake and the synchronization coordinator.
+func (b *assemblyBuild) buildSync(ctx context.Context) error {
+	var err error
+	intakeRepo := intake.NewRepository(b.db, b.app.Registry)
+	pipeline := intake.New(b.app.Registry, intakeRepo, b.app.files, b.app.pool)
+	if err = pipeline.ConfigureLimits(b.budgets.IncomingMessageBytes, b.budgets.BodyBytes); err != nil {
+		return err
 	}
-	roundRepo := rounds.NewPostgres(db, app.Registry)
-	executor, err := syncengine.New(syncengine.Config{Registry: app.Registry, Slots: app.Slots, Accounts: app.Accounts, Sessions: app.ProviderSessions, Addresses: app.Addresses, Intake: intakeRepo, Pipeline: pipeline, Rounds: roundRepo, MaxPendingSources: process.MaximumSources})
+	roundRepo := rounds.NewPostgres(b.db, b.app.Registry)
+	executor, err := syncengine.New(syncengine.Config{Registry: b.app.Registry, Slots: b.app.Slots, Accounts: b.app.Accounts, Sessions: b.app.ProviderSessions, Addresses: b.app.Addresses, Intake: intakeRepo, Pipeline: pipeline, Rounds: roundRepo, MaxPendingSources: b.process.MaximumSources})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	app.Synchronization, err = rounds.New(rounds.Config{Workers: settings.SyncConcurrency, MaxSources: process.MaximumSources, EventCapacity: 2000, AllowDegradedDirectory: true, StepTimeout: budgets.SyncSegment, RoundTimeout: budgets.SyncRoundActive}, roundRepo, executor, app.Registry, app.Slots)
+	b.app.Synchronization, err = rounds.New(rounds.Config{Workers: b.settings.SyncConcurrency, MaxSources: b.process.MaximumSources, EventCapacity: 2000, AllowDegradedDirectory: true, StepTimeout: b.budgets.SyncSegment, RoundTimeout: b.budgets.SyncRoundActive}, roundRepo, executor, b.app.Registry, b.app.Slots)
 	if err != nil {
-		return nil, err
+		return err
 	}
+	return nil
+}
+
+// buildMail wires mail reading, draft/SMTP transports and mailout.
+func (b *assemblyBuild) buildMail(ctx context.Context) error {
+	var err error
 	readLimits := mailview.DefaultLimits()
-	readLimits.BodyBytes = budgets.BodyBytes
-	readLimits.MessageBytes = archiveBytes
-	app.Mail, err = mailview.New(ctx, db, settings.ID, app.Authority, app.files, mailview.Options{Limits: readLimits, Wake: func(source int64) { app.Synchronization.Wake(source, rounds.Public) }})
+	readLimits.BodyBytes = b.budgets.BodyBytes
+	readLimits.MessageBytes = b.archiveBytes
+	b.app.Mail, err = mailview.New(ctx, b.db, b.settings.ID, b.app.Authority, b.app.files, mailview.Options{Limits: readLimits, Wake: func(source int64) { b.app.Synchronization.Wake(source, rounds.Public) }})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	drafts, err := applemail.NewDraftWriter(applemail.DraftConfig{ReadPool: app.pool, Credentials: func(ctx context.Context, mailbox applemail.AppleMailbox) (applemail.DraftEndpoint, error) {
-		account, err := app.Accounts.Reveal(ctx, mailbox.SourceID)
-		if err != nil || account.Source.Kind != accounts.AppleDirect || account.Source.Apple == nil || account.Source.Apple.Revision != mailbox.PrincipalRevision || !strings.EqualFold(account.Source.Apple.AppleID, mailbox.AppleID) || account.Source.Apple.DSID == nil || *account.Source.Apple.DSID != mailbox.DSID {
+	drafts, err := applemail.NewDraftWriter(applemail.DraftConfig{ReadPool: b.app.pool, Credentials: func(ctx context.Context, mailbox applemail.AppleMailbox) (applemail.DraftEndpoint, error) {
+		account, err := b.app.Accounts.Reveal(ctx, mailbox.SourceID)
+		if err != nil || !draftAccountEligible(account, mailbox) {
 			return applemail.DraftEndpoint{}, mailout.ErrIneligible
 		}
 		endpoint := account.Source.Endpoint
 		return applemail.DraftEndpoint{Host: endpoint.Host, Port: uint16(endpoint.Port), Username: endpoint.Username, Password: account.Credentials.IMAPPassword}, nil
 	}, AcquireSlot: func(ctx context.Context, gate *sourceguard.Lease) (io.Closer, error) {
-		return app.Slots.Acquire(ctx, gate)
-	}, DialContext: route.DialContext})
+		return b.app.Slots.Acquire(ctx, gate)
+	}, DialContext: b.route.DialContext})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	smtpProxy, err := process.SMTPProxyURL()
+	smtpProxy, err := b.process.SMTPProxyURL()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	smtpRoute, err := networkroute.New(smtpProxy, networkroute.Options{})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	smtpTransport, err := applemail.NewSMTPTransport(applemail.SMTPConfig{Drafts: drafts, DialContext: smtpRoute.DialContext})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	provider, err := applemail.New(applemail.Config{Sessions: app.ProviderSessions, Drafts: drafts, SMTP: smtpTransport})
+	provider, err := applemail.New(applemail.Config{Sessions: b.app.ProviderSessions, Drafts: drafts, SMTP: smtpTransport})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	app.Mailout, err = mailout.New(ctx, db, settings.ID, box, app.Registry, provider, mailout.Options{AuthorizeBootstrap: httpapi.AuthorizeMailBootstrap})
+	b.app.Mailout, err = mailout.New(ctx, b.db, b.settings.ID, b.box, b.app.Registry, provider, mailout.Options{AuthorizeBootstrap: httpapi.AuthorizeMailBootstrap})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	app.Creation, err = creationengine.New(ctx, db, settings.ID, app.Registry, app.Addresses, app.ProviderSessions.Provider, creationengine.Options{Logger: logger})
+	return nil
+}
+
+// buildWorkersAndUI wires creation/body/seen workers, IMAPS, the web UIs
+// and finally the management handler.
+func (b *assemblyBuild) buildWorkersAndUI(ctx context.Context) error {
+	var err error
+	b.app.Creation, err = creationengine.New(ctx, b.db, b.settings.ID, b.app.Registry, b.app.Addresses, b.app.ProviderSessions.Provider, creationengine.Options{Logger: b.logger})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	app.Bodies, err = bodymaintenance.New(ctx, db, settings.ID, app.files, app.Registry, bodymaintenance.Options{CapacityBytes: settings.ArchiveCapacityBytes})
+	b.app.Bodies, err = bodymaintenance.New(ctx, b.db, b.settings.ID, b.app.files, b.app.Registry, bodymaintenance.Options{CapacityBytes: b.settings.ArchiveCapacityBytes})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	app.Seen, err = seenworker.New(ctx, db, settings.ID, box, app.Registry, app.Slots, seenworker.Options{Writer: seenworker.WriterConfig{DialContext: route.DialContext}})
+	b.app.Seen, err = seenworker.New(ctx, b.db, b.settings.ID, b.box, b.app.Registry, b.app.Slots, seenworker.Options{Writer: seenworker.WriterConfig{DialContext: b.route.DialContext}})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	certificate, err := installationresources.Certificate(settings)
+	certificate, err := installationresources.Certificate(b.settings)
 	if err != nil {
-		return nil, errors.New("application: installed IMAPS certificate pair could not be loaded")
+		return errors.New("application: installed IMAPS certificate pair could not be loaded")
 	}
-	app.IMAPS, err = accessimap.New(app.Authority, app.Mail, accessimap.Options{TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certificate}}})
+	b.app.IMAPS, err = accessimap.New(b.app.Authority, b.app.Mail, accessimap.Options{TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certificate}}})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	app.ui, err = httpapi.NewManagementUIWithRecovery(process.WebDirectory, httpapi.ManagementUIPath, process.PreviousManagementPath, process.RecoveryManagementPath)
+	b.app.ui, err = httpapi.NewManagementUIWithRecovery(b.process.WebDirectory, httpapi.ManagementUIPath, b.process.PreviousManagementPath, b.process.RecoveryManagementPath)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	app.publicUI, err = httpapi.NewPublicViewerUI(process.WebDirectory)
+	b.app.publicUI, err = httpapi.NewPublicViewerUI(b.process.WebDirectory)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	app.documentation, err = httpapi.NewPublicDocumentation(process.WebDirectory)
+	b.app.documentation, err = httpapi.NewPublicDocumentation(b.process.WebDirectory)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	app.Handler, err = app.managementHandler(db)
+	b.app.Handler, err = b.app.managementHandler(b.db)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return app, nil
+	return nil
 }
 
 func (app *Assembly) managementHandler(db *sql.DB) (http.Handler, error) {

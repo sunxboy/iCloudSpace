@@ -139,30 +139,37 @@ func (ui *ManagementUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
-	if relative != "" && relative != "index.html" {
-		if strings.Contains(relative, "\\") || path.Clean(relative) != relative || strings.HasPrefix(relative, "/") {
-			http.NotFound(w, r)
-			return
-		}
-		file, err := ui.bundle.Open(relative)
-		if err == nil {
-			defer file.Close()
-			info, e := file.Stat()
-			if e == nil && info.Mode().IsRegular() {
-				w.Header().Set("Cache-Control", "no-cache")
-				if strings.HasPrefix(relative, "assets/") {
-					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-				}
-				http.ServeContent(w, r, info.Name(), info.ModTime(), file)
-				return
-			}
-		}
-		if relative == "assets" || strings.HasPrefix(relative, "assets/") || path.Ext(relative) != "" {
-			http.NotFound(w, r)
-			return
-		}
+	if relative != "" && relative != "index.html" && ui.serveAsset(w, r, relative) {
+		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(ui.index))
+}
+
+// serveAsset serves one bundle file, or a 404 for asset-shaped paths.
+// It returns false only for extensionless SPA routes, which fall through
+// to the index document.
+func (ui *ManagementUI) serveAsset(w http.ResponseWriter, r *http.Request, relative string) bool {
+	if strings.Contains(relative, "\\") || path.Clean(relative) != relative || strings.HasPrefix(relative, "/") {
+		http.NotFound(w, r)
+		return true
+	}
+	file, err := ui.bundle.Open(relative)
+	if err == nil {
+		defer file.Close()
+		if info, e := file.Stat(); e == nil && info.Mode().IsRegular() {
+			w.Header().Set("Cache-Control", "no-cache")
+			if strings.HasPrefix(relative, "assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			}
+			http.ServeContent(w, r, info.Name(), info.ModTime(), file)
+			return true
+		}
+	}
+	if relative == "assets" || strings.HasPrefix(relative, "assets/") || path.Ext(relative) != "" {
+		http.NotFound(w, r)
+		return true
+	}
+	return false
 }

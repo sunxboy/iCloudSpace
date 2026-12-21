@@ -8,6 +8,9 @@ import type { ArchiveFilter } from '../alias-archive.ts'
 import { handoffEntryReference, mergeReferenceLists, previousControlBase } from '../../control/entry-handoff.ts'
 import type { ClientStateStorage } from '../../control/client-state-handoff.ts'
 
+export const notifyAliases = (sourceID?: string) => window.dispatchEvent(new CustomEvent('icloudspace:aliases-changed', { detail: { accountId: sourceID } }))
+export const notifyGroups = () => window.dispatchEvent(new Event('icloudspace:groups'))
+
 export type AliasRows = { items: AddressMetadata[]; total: number }
 export interface AliasFilters { source: string; group: string; query: string; withoutMail: boolean; archive: ArchiveFilter }
 export function aliasFilter(value: AliasFilters): AddressFilter {
