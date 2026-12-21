@@ -162,44 +162,55 @@ func parseAddressQuery(r *http.Request) (addresses.Filter, int, int, error) {
 	input := addressFilterInput{Query: q.Get("query"), Archive: q.Get("archive")}
 	page, size := 1, addresses.DefaultLimit
 	for name, values := range q {
-		if len(values) != 1 {
-			return addresses.Filter{}, 0, 0, addresses.ErrInvalid
-		}
-		switch name {
-		case "source_id":
-			input.SourceID = &values[0]
-		case "group_id":
-			input.GroupID = &values[0]
-		case "query", "archive":
-		case "ungrouped", "enabled", "has_mail":
-			if values[0] != "true" && values[0] != "false" {
-				return addresses.Filter{}, 0, 0, addresses.ErrInvalid
-			}
-			v := values[0] == "true"
-			switch name {
-			case "ungrouped":
-				input.Ungrouped = v
-			case "enabled":
-				input.Enabled = &v
-			case "has_mail":
-				input.HasMail = &v
-			}
-		case "page", "page_size":
-			v, err := strconv.ParseUint(values[0], 10, 31)
-			if err != nil || v < 1 || name == "page_size" && v > addresses.MaximumLimit {
-				return addresses.Filter{}, 0, 0, addresses.ErrInvalid
-			}
-			if name == "page" {
-				page = int(v)
-			} else {
-				size = int(v)
-			}
-		default:
+		if len(values) != 1 || !applyAddressQueryField(&input, &page, &size, name, values[0]) {
 			return addresses.Filter{}, 0, 0, addresses.ErrInvalid
 		}
 	}
 	filter, err := input.filter()
 	return filter, page, size, err
+}
+
+// applyAddressQueryField folds one validated query field into the filter
+// input and pagination; false means the field or value is not admitted.
+func applyAddressQueryField(input *addressFilterInput, page, size *int, name, value string) bool {
+	switch name {
+	case "source_id":
+		input.SourceID = &value
+	case "group_id":
+		input.GroupID = &value
+	case "query", "archive":
+	case "ungrouped", "enabled", "has_mail":
+		return applyAddressBoolField(input, name, value)
+	case "page", "page_size":
+		v, err := strconv.ParseUint(value, 10, 31)
+		if err != nil || v < 1 || name == "page_size" && v > addresses.MaximumLimit {
+			return false
+		}
+		if name == "page" {
+			*page = int(v)
+		} else {
+			*size = int(v)
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+func applyAddressBoolField(input *addressFilterInput, name, value string) bool {
+	if value != "true" && value != "false" {
+		return false
+	}
+	v := value == "true"
+	switch name {
+	case "ungrouped":
+		input.Ungrouped = v
+	case "enabled":
+		input.Enabled = &v
+	case "has_mail":
+		input.HasMail = &v
+	}
+	return true
 }
 
 func (a *ManagementAddresses) list(w http.ResponseWriter, r *http.Request) {

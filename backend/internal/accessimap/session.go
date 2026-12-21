@@ -210,57 +210,23 @@ func (s *session) poll(w *imapserver.UpdateWriter, allowExpunge bool, lease *add
 	if !s.selected {
 		return nil
 	}
-	var status mailview.PollMetadata
-	if freshAdmission {
-		next, ok := lease.InitialUIDNext(s.service.authority)
-		if !ok || next < 1 || next > 4294967296 {
-			return imapserver.ErrAuthFailed
-		}
-		status = mailview.PollMetadata{UIDValidity: lease.Identity().UIDValidity, UIDNext: next}
-	} else {
-		var e error
-		status, e = s.service.views.PollMetadata(s.ctx, lease)
-		if e != nil {
-			return cancelled(s.ctx)
-		}
+	status, e := s.pollStatus(lease, freshAdmission)
+	if e != nil {
+		return e
 	}
-	if status.UIDValidity != s.uidValidity {
+	if status.UIDValidity != s.uidValidity || status.UIDNext < s.uidNext {
 		return imapserver.ErrAuthFailed
 	}
 	if status.UIDNext == s.uidNext {
 		return nil
-	}
-	if status.UIDNext < s.uidNext {
-		return imapserver.ErrAuthFailed
 	}
 	current, e := s.loadUIDs(lease)
 	if e != nil {
 		return e
 	}
 	previousCount := len(s.uids)
-	if allowExpunge {
-		present := make(map[uint32]bool, len(current))
-		for _, uid := range current {
-			present[uid] = true
-		}
-		for i := len(s.uids) - 1; i >= 0; i-- {
-			if !present[s.uids[i]] {
-				if e = w.WriteExpunge(uint32(i + 1)); e != nil {
-					return e
-				}
-			}
-		}
-		s.uids = current
-	} else {
-		known := map[uint32]bool{}
-		for _, uid := range s.uids {
-			known[uid] = true
-		}
-		for _, uid := range current {
-			if !known[uid] {
-				s.uids = append(s.uids, uid)
-			}
-		}
+	if e := s.reconcileUIDs(w, current, allowExpunge); e != nil {
+		return e
 	}
 	s.uidNext = status.UIDNext
 	if previousCount == len(s.uids) {
@@ -268,6 +234,55 @@ func (s *session) poll(w *imapserver.UpdateWriter, allowExpunge bool, lease *add
 	}
 	return w.WriteNumMessages(uint32(len(s.uids)))
 }
+
+// pollStatus resolves the current mailbox high-water, either from a fresh
+// admission lease or from the mail view.
+func (s *session) pollStatus(lease *addressauth.Lease, freshAdmission bool) (mailview.PollMetadata, error) {
+	if freshAdmission {
+		next, ok := lease.InitialUIDNext(s.service.authority)
+		if !ok || next < 1 || next > 4294967296 {
+			return mailview.PollMetadata{}, imapserver.ErrAuthFailed
+		}
+		return mailview.PollMetadata{UIDValidity: lease.Identity().UIDValidity, UIDNext: next}, nil
+	}
+	status, e := s.service.views.PollMetadata(s.ctx, lease)
+	if e != nil {
+		return mailview.PollMetadata{}, cancelled(s.ctx)
+	}
+	return status, nil
+}
+
+// reconcileUIDs folds the current UID snapshot into the session cache,
+// emitting expunges only when the poll boundary permits them; otherwise
+// vanished UIDs are retained and only arrivals are appended.
+func (s *session) reconcileUIDs(w *imapserver.UpdateWriter, current []uint32, allowExpunge bool) error {
+	if allowExpunge {
+		present := make(map[uint32]bool, len(current))
+		for _, uid := range current {
+			present[uid] = true
+		}
+		for i := len(s.uids) - 1; i >= 0; i-- {
+			if !present[s.uids[i]] {
+				if e := w.WriteExpunge(uint32(i + 1)); e != nil {
+					return e
+				}
+			}
+		}
+		s.uids = current
+		return nil
+	}
+	known := map[uint32]bool{}
+	for _, uid := range s.uids {
+		known[uid] = true
+	}
+	for _, uid := range current {
+		if !known[uid] {
+			s.uids = append(s.uids, uid)
+		}
+	}
+	return nil
+}
+
 func (s *session) Poll(w *imapserver.UpdateWriter, allowExpunge bool) error {
 	if !s.authenticated {
 		return nil

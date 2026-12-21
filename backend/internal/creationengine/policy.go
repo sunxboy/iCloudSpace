@@ -97,6 +97,98 @@ func (e *Engine) Disable(ctx context.Context, source, expectedRevision int64) (P
 	return e.change(ctx, source, expectedRevision, nil, &enabled)
 }
 
+func (e *Engine) loadPolicyForChange(ctx context.Context, tx *sql.Tx, id, expected int64) (Policy, int64, error) {
+	p, err := readPolicy(tx.QueryRowContext(ctx, `SELECT `+policyColumns+` FROM space.creation_policies WHERE source_id=$1 FOR UPDATE`, id))
+	if errors.Is(err, ErrNotFound) {
+		p = Policy{SourceID: id, ScheduleKind: "scheduled", AttemptsPerRound: MaximumAttempts, CreatedAt: e.options.Clock()}
+	} else if err != nil {
+		return p, 0, err
+	}
+	if p.Revision != expected {
+		return p, 0, ErrConflict
+	}
+	revision, err := nextRevision(p.Revision)
+	if err != nil {
+		return p, 0, err
+	}
+	return p, revision, nil
+}
+
+func applyPolicyChange(p Policy, settings *Settings, toggle *bool, source sourceState) (Policy, error) {
+	if settings != nil {
+		p.MaximumAddresses = settings.MaximumAddresses
+		p.AttemptsPerRound = settings.AttemptsPerRound
+		p.ScheduleKind = "scheduled"
+		p.IntervalMilliseconds = nil
+	}
+	if toggle != nil {
+		p.Enabled = *toggle
+	}
+	if p.Enabled && (!eligible(source) || p.ScheduleKind != "scheduled" || p.AttemptsPerRound < 1 || p.AttemptsPerRound > MaximumAttempts) {
+		return p, ErrIneligible
+	}
+	return p, nil
+}
+
+func (e *Engine) planPolicySlots(ctx context.Context, tx *sql.Tx, id int64, p Policy, settings *Settings, now int64) ([]int64, error) {
+	var slots []int64
+	var err error
+	if !p.Enabled || settings != nil {
+		if err = cancelScheduled(ctx, tx, id, now); err != nil {
+			return nil, err
+		}
+	} else {
+		var n int
+		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM space.creation_slots WHERE source_id=$1 AND state='scheduled'`, id).Scan(&n); err != nil {
+			return nil, storage(ctx)
+		}
+		if n > 0 {
+			slots = []int64{}
+		}
+	}
+	if p.Enabled && slots == nil {
+		first, err := add(now, int64(MinimumInterval))
+		if err != nil {
+			return nil, err
+		}
+		if p.CooldownUntil != nil && *p.CooldownUntil > first {
+			first = *p.CooldownUntil
+		}
+		slots, err = e.plan(first, p.AttemptsPerRound)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return slots, nil
+}
+
+func persistPolicyChange(ctx context.Context, tx *sql.Tx, id int64, p Policy, revision int64, slots []int64, blocked bool, now int64) error {
+	paused := p.PausedReason
+	if p.Enabled {
+		paused = ""
+	} else if !blocked {
+		paused = "disabled"
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO space.creation_policies(source_id,enabled,revision,schedule_kind,interval_milliseconds,maximum_addresses,attempts_per_round,cooldown_until,paused_reason,last_attempted_at,last_confirmed_at,last_address,last_error_detail,created_at,updated_at)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+ ON CONFLICT(source_id) DO UPDATE SET enabled=EXCLUDED.enabled,revision=EXCLUDED.revision,schedule_kind=EXCLUDED.schedule_kind,interval_milliseconds=EXCLUDED.interval_milliseconds,maximum_addresses=EXCLUDED.maximum_addresses,attempts_per_round=EXCLUDED.attempts_per_round,paused_reason=EXCLUDED.paused_reason,updated_at=greatest(space.creation_policies.updated_at+1,EXCLUDED.updated_at)`, id, p.Enabled, revision, p.ScheduleKind, p.IntervalMilliseconds, p.MaximumAddresses, p.AttemptsPerRound, p.CooldownUntil, paused, p.LastAttemptedAt, p.LastConfirmedAt, p.LastAddress, p.LastErrorDetail, p.CreatedAt, now)
+	if err != nil {
+		return storage(ctx)
+	}
+	if len(slots) > 0 {
+		if err = insertPlan(ctx, tx, id, revision, slots, now); err != nil {
+			return err
+		}
+	}
+	if err = audit(ctx, tx, id, "", "creation_policy_changed", "success", now); err != nil {
+		return storage(ctx)
+	}
+	if err = commit(tx); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (e *Engine) change(ctx context.Context, id, expected int64, settings *Settings, toggle *bool) (Policy, error) {
 	if e == nil || id < 1 || expected < 0 {
 		return Policy{}, ErrInvalid
@@ -115,30 +207,13 @@ func (e *Engine) change(ctx context.Context, id, expected int64, settings *Setti
 	if err != nil {
 		return Policy{}, err
 	}
-	p, err := readPolicy(tx.QueryRowContext(ctx, `SELECT `+policyColumns+` FROM space.creation_policies WHERE source_id=$1 FOR UPDATE`, id))
-	if errors.Is(err, ErrNotFound) {
-		p = Policy{SourceID: id, ScheduleKind: "scheduled", AttemptsPerRound: MaximumAttempts, CreatedAt: e.options.Clock()}
-	} else if err != nil {
-		return p, err
-	}
-	if p.Revision != expected {
-		return p, ErrConflict
-	}
-	revision, err := nextRevision(p.Revision)
+	p, revision, err := e.loadPolicyForChange(ctx, tx, id, expected)
 	if err != nil {
 		return p, err
 	}
-	if settings != nil {
-		p.MaximumAddresses = settings.MaximumAddresses
-		p.AttemptsPerRound = settings.AttemptsPerRound
-		p.ScheduleKind = "scheduled"
-		p.IntervalMilliseconds = nil
-	}
-	if toggle != nil {
-		p.Enabled = *toggle
-	}
-	if p.Enabled && (!eligible(source) || p.ScheduleKind != "scheduled" || p.AttemptsPerRound < 1 || p.AttemptsPerRound > MaximumAttempts) {
-		return p, ErrIneligible
+	p, err = applyPolicyChange(p, settings, toggle, source)
+	if err != nil {
+		return p, err
 	}
 	blocked, err := unresolved(ctx, tx, id)
 	if err != nil {
@@ -148,54 +223,11 @@ func (e *Engine) change(ctx context.Context, id, expected int64, settings *Setti
 		return p, ErrUnresolved
 	}
 	now := e.options.Clock()
-	var slots []int64
-	if !p.Enabled || settings != nil {
-		if err = cancelScheduled(ctx, tx, id, now); err != nil {
-			return p, err
-		}
-	} else {
-		var n int
-		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM space.creation_slots WHERE source_id=$1 AND state='scheduled'`, id).Scan(&n); err != nil {
-			return p, storage(ctx)
-		}
-		if n > 0 {
-			slots = []int64{}
-		}
-	}
-	if p.Enabled && slots == nil {
-		first, err := add(now, int64(MinimumInterval))
-		if err != nil {
-			return p, err
-		}
-		if p.CooldownUntil != nil && *p.CooldownUntil > first {
-			first = *p.CooldownUntil
-		}
-		slots, err = e.plan(first, p.AttemptsPerRound)
-		if err != nil {
-			return p, err
-		}
-	}
-	paused := p.PausedReason
-	if p.Enabled {
-		paused = ""
-	} else if !blocked {
-		paused = "disabled"
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO space.creation_policies(source_id,enabled,revision,schedule_kind,interval_milliseconds,maximum_addresses,attempts_per_round,cooldown_until,paused_reason,last_attempted_at,last_confirmed_at,last_address,last_error_detail,created_at,updated_at)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
- ON CONFLICT(source_id) DO UPDATE SET enabled=EXCLUDED.enabled,revision=EXCLUDED.revision,schedule_kind=EXCLUDED.schedule_kind,interval_milliseconds=EXCLUDED.interval_milliseconds,maximum_addresses=EXCLUDED.maximum_addresses,attempts_per_round=EXCLUDED.attempts_per_round,paused_reason=EXCLUDED.paused_reason,updated_at=greatest(space.creation_policies.updated_at+1,EXCLUDED.updated_at)`, id, p.Enabled, revision, p.ScheduleKind, p.IntervalMilliseconds, p.MaximumAddresses, p.AttemptsPerRound, p.CooldownUntil, paused, p.LastAttemptedAt, p.LastConfirmedAt, p.LastAddress, p.LastErrorDetail, p.CreatedAt, now)
+	slots, err := e.planPolicySlots(ctx, tx, id, p, settings, now)
 	if err != nil {
-		return p, storage(ctx)
+		return p, err
 	}
-	if len(slots) > 0 {
-		if err = insertPlan(ctx, tx, id, revision, slots, now); err != nil {
-			return p, err
-		}
-	}
-	if err = audit(ctx, tx, id, "", "creation_policy_changed", "success", now); err != nil {
-		return p, storage(ctx)
-	}
-	if err = commit(tx); err != nil {
+	if err = persistPolicyChange(ctx, tx, id, p, revision, slots, blocked, now); err != nil {
 		return p, err
 	}
 	e.notify()

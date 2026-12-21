@@ -20,24 +20,9 @@ func (a *OAuthToken) compatibleToken(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, http.StatusMethodNotAllowed, "invalid_request", "令牌接口仅接受 POST")
 		return
 	}
-	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || media != "application/x-www-form-urlencoded" || r.URL.RawQuery != "" {
-		oauthError(w, http.StatusBadRequest, "invalid_request", "请求必须使用表单编码")
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, oauthFormLimit)
-	if r.ParseForm() != nil {
-		oauthError(w, http.StatusBadRequest, "invalid_request", "请求表单无效")
-		return
-	}
-	clients, refreshes, grants := r.PostForm["client_id"], r.PostForm["refresh_token"], r.PostForm["grant_type"]
-	if len(clients) != 1 || len(refreshes) != 1 || len(grants) != 1 || grants[0] != "refresh_token" || len(r.PostForm) != 3 {
-		oauthError(w, http.StatusBadRequest, "invalid_request", "client_id、refresh_token 和 grant_type 必须各出现一次")
-		return
-	}
-	client, refresh := strings.TrimSpace(clients[0]), refreshes[0]
-	if client == "" || refresh == "" || strings.TrimSpace(refresh) != refresh || strings.ContainsAny(client+refresh, " \t\r\n") {
-		oauthError(w, http.StatusUnauthorized, "invalid_client", "客户端凭证无效")
+	client, refresh, status, code, message := compatibleTokenForm(w, r)
+	if status != 0 {
+		oauthError(w, status, code, message)
 		return
 	}
 	issued, err := a.authority.Refresh(r.Context(), addressauth.RefreshRequest{
@@ -58,4 +43,27 @@ func (a *OAuthToken) compatibleToken(w http.ResponseWriter, r *http.Request) {
 		TokenType   string `json:"token_type"`
 		ExpiresIn   int    `json:"expires_in"`
 	}{issued.Token, "Bearer", 3600})
+}
+
+// compatibleTokenForm validates the exact three-field refresh form. A zero
+// status means client/refresh are usable; otherwise status/code/message are
+// the wire error to emit. It performs no issuance and never retries.
+func compatibleTokenForm(w http.ResponseWriter, r *http.Request) (client, refresh string, status int, code, message string) {
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || media != "application/x-www-form-urlencoded" || r.URL.RawQuery != "" {
+		return "", "", http.StatusBadRequest, "invalid_request", "请求必须使用表单编码"
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, oauthFormLimit)
+	if r.ParseForm() != nil {
+		return "", "", http.StatusBadRequest, "invalid_request", "请求表单无效"
+	}
+	clients, refreshes, grants := r.PostForm["client_id"], r.PostForm["refresh_token"], r.PostForm["grant_type"]
+	if len(clients) != 1 || len(refreshes) != 1 || len(grants) != 1 || grants[0] != "refresh_token" || len(r.PostForm) != 3 {
+		return "", "", http.StatusBadRequest, "invalid_request", "client_id、refresh_token 和 grant_type 必须各出现一次"
+	}
+	client, refresh = strings.TrimSpace(clients[0]), refreshes[0]
+	if client == "" || refresh == "" || strings.TrimSpace(refresh) != refresh || strings.ContainsAny(client+refresh, " \t\r\n") {
+		return "", "", http.StatusUnauthorized, "invalid_client", "客户端凭证无效"
+	}
+	return client, refresh, 0, "", ""
 }

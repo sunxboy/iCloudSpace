@@ -32,18 +32,27 @@ func New(ctx context.Context, db *sql.DB, installation string, authority *addres
 	if db.QueryRowContext(ctx, `SELECT installation_id FROM space.installation WHERE singleton`).Scan(&actual) != nil || actual != installation {
 		return nil, ErrDenied
 	}
+	options = withDefaults(options)
+	if !validLimits(options.Limits) {
+		return nil, ErrInvalid
+	}
+	return &Service{db: db, installation: installation, authority: authority, blobs: blobs, options: options, commit: func(tx *sql.Tx) error { return tx.Commit() }}, nil
+}
+func withDefaults(options Options) Options {
 	if options.Clock == nil {
 		options.Clock = func() int64 { return time.Now().UnixNano() }
 	}
 	if options.Limits == (content.Limits{}) {
 		options.Limits = DefaultLimits()
 	}
-	l := options.Limits
-	if l.MessageBytes < 1 || l.HeaderBytes < 1 || l.BodyBytes < 1 || l.AttachmentBytes < 1 || l.Parts < 1 || l.Depth < 1 || l.Addresses < 1 || l.Attachments < 1 {
-		return nil, ErrInvalid
-	}
-	return &Service{db: db, installation: installation, authority: authority, blobs: blobs, options: options, commit: func(tx *sql.Tx) error { return tx.Commit() }}, nil
+	return options
 }
+
+func validLimits(l content.Limits) bool {
+	return l.MessageBytes >= 1 && l.HeaderBytes >= 1 && l.BodyBytes >= 1 && l.AttachmentBytes >= 1 &&
+		l.Parts >= 1 && l.Depth >= 1 && l.Addresses >= 1 && l.Attachments >= 1
+}
+
 func validKey(s string) bool {
 	return s != "" && len(s) <= 256 && utf8.ValidString(s) && !strings.ContainsAny(s, "\x00\r\n")
 }

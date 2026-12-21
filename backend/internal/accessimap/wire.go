@@ -151,49 +151,73 @@ func (w *secureWire) Write(p []byte) (int, error) {
 		}
 		b := p[offset]
 		offset++
-		if w.lineType == 0 {
-			if b == '*' || b == '+' {
-				w.lineType = b
-			} else {
-				w.lineType = 't'
-			}
+		done, err := w.writeByte(&out, b)
+		if err != nil {
+			return 0, err
 		}
-		if w.lineType == 't' {
-			w.statusLine = append(w.statusLine, b)
-			if len(w.statusLine) > 64<<10 {
-				return 0, errors.New("accessimap: invalid status framing")
-			}
-		} else {
-			out.WriteByte(b)
-		}
-		w.tail = append(w.tail, b)
-		if len(w.tail) > 40 {
-			w.tail = w.tail[len(w.tail)-40:]
-		}
-		if !bytes.HasSuffix(w.tail, []byte("\r\n")) {
-			continue
-		}
-		if n, ok := literalLength(w.tail); ok {
-			w.literal = n
-			w.tail = nil
-			continue
-		}
-		if w.lineType == 't' {
-			line := w.statusLine
-			w.mu.Lock()
-			selecting := w.selecting
-			w.mu.Unlock()
-			if selecting && bytes.HasSuffix(line, []byte(" OK [READ-WRITE] SELECT completed\r\n")) {
-				line = bytes.Replace(line, []byte("[READ-WRITE]"), []byte("[READ-ONLY]"), 1)
-			}
-			out.Write(line)
-			complete = taggedCompletion(line) || complete
-			w.statusLine = nil
-		}
-		w.lineType = 0
-		w.tail = nil
+		complete = done || complete
 	}
-	data := out.Bytes()
+	if err := w.flushWire(out.Bytes()); err != nil {
+		return 0, err
+	}
+	if complete {
+		w.release(nil)
+	}
+	return len(p), nil
+}
+
+// writeByte advances the line/literal framing state machine by one byte
+// outside a literal, buffering untagged lines and holding tagged status
+// lines until their completion can be classified (and SELECT rewritten).
+// It reports whether a tagged completion line finished at this byte.
+func (w *secureWire) writeByte(out *bytes.Buffer, b byte) (bool, error) {
+	if w.lineType == 0 {
+		if b == '*' || b == '+' {
+			w.lineType = b
+		} else {
+			w.lineType = 't'
+		}
+	}
+	if w.lineType == 't' {
+		w.statusLine = append(w.statusLine, b)
+		if len(w.statusLine) > 64<<10 {
+			return false, errors.New("accessimap: invalid status framing")
+		}
+	} else {
+		out.WriteByte(b)
+	}
+	w.tail = append(w.tail, b)
+	if len(w.tail) > 40 {
+		w.tail = w.tail[len(w.tail)-40:]
+	}
+	if !bytes.HasSuffix(w.tail, []byte("\r\n")) {
+		return false, nil
+	}
+	if n, ok := literalLength(w.tail); ok {
+		w.literal = n
+		w.tail = nil
+		return false, nil
+	}
+	complete := false
+	if w.lineType == 't' {
+		line := w.statusLine
+		w.mu.Lock()
+		selecting := w.selecting
+		w.mu.Unlock()
+		if selecting && bytes.HasSuffix(line, []byte(" OK [READ-WRITE] SELECT completed\r\n")) {
+			line = bytes.Replace(line, []byte("[READ-WRITE]"), []byte("[READ-ONLY]"), 1)
+		}
+		out.Write(line)
+		complete = taggedCompletion(line)
+		w.statusLine = nil
+	}
+	w.lineType = 0
+	w.tail = nil
+	return complete, nil
+}
+
+// flushWire writes all buffered bytes, closing the wire on any failure.
+func (w *secureWire) flushWire(data []byte) error {
 	for len(data) > 0 {
 		n, e := w.Conn.Write(data)
 		if n > 0 {
@@ -201,15 +225,12 @@ func (w *secureWire) Write(p []byte) (int, error) {
 		}
 		if e != nil {
 			w.Close()
-			return 0, e
+			return e
 		}
 		if n == 0 {
 			w.Close()
-			return 0, io.ErrShortWrite
+			return io.ErrShortWrite
 		}
 	}
-	if complete {
-		w.release(nil)
-	}
-	return len(p), nil
+	return nil
 }

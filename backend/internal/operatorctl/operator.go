@@ -284,36 +284,15 @@ func recoverTransaction(ctx context.Context, o *opened, conn *sql.Conn, id int64
 	if tx.QueryRowContext(ctx, `SELECT i.installation_id,i.writes_enabled,k.proof FROM space.installation i JOIN space.key_binding k USING(singleton) WHERE i.singleton AND k.binding_version=1 FOR SHARE OF i,k`).Scan(&actual, &writable, &proof) != nil {
 		return ErrBinding
 	}
-	box, err := o.process.Vault()
-	if err != nil {
-		return ErrBinding
-	}
-	want, err := box.Fingerprint(o.process.InstallationID)
-	if err != nil || actual != o.process.InstallationID || subtle.ConstantTimeCompare(proof, want[:]) != 1 {
-		return ErrBinding
+	if err := verifyRecoveryBinding(o, actual, proof); err != nil {
+		return err
 	}
 	if !writable {
 		return ErrReadOnly
 	}
-	var epoch int64
-	var enabled bool
-	if tx.QueryRowContext(ctx, `SELECT session_epoch,enabled FROM space.operators WHERE id=$1 FOR UPDATE`, id).Scan(&epoch, &enabled) != nil || !enabled || epoch == math.MaxInt64 {
-		return ErrOperator
-	}
-	var now int64
-	if tx.QueryRowContext(ctx, `SELECT space.clock_ns()`).Scan(&now) != nil || now <= 0 {
-		return ErrDatabase
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE space.operators SET password_encoding=$2,session_epoch=$3,updated_at=greatest(updated_at+1,$4) WHERE id=$1`, id, string(encoded), epoch+1, now); err != nil {
-		return ErrDatabase
-	}
-	changed, err := tx.ExecContext(ctx, `UPDATE space.operator_sessions SET revoked_at=coalesce(revoked_at,$2) WHERE operator_id=$1`, id, now)
+	epoch, now, count, err := applyRecovery(ctx, tx, id, encoded)
 	if err != nil {
-		return ErrDatabase
-	}
-	count, err := changed.RowsAffected()
-	if err != nil {
-		return ErrDatabase
+		return err
 	}
 	if operationlog.RecordAuditTx(ctx, tx, operationlog.Record{OccurredAt: now, ActorKind: "system", ActorRef: "operatorctl", Action: "management.operator_recovered", ResourceKind: "operator", ResourceRef: strconv.FormatInt(id, 10), Outcome: "success", CorrelationKey: result.OperationID, Origin: "offline_cli", Fields: map[string]string{"component": "operatorctl"}}) != nil {
 		return ErrDatabase
@@ -327,4 +306,42 @@ func recoverTransaction(ctx context.Context, o *opened, conn *sql.Conn, id int64
 	result.Epoch = result.ExpectedEpoch
 	result.RevokedSessions = strconv.FormatInt(count, 10)
 	return nil
+}
+
+// verifyRecoveryBinding checks the installation identity and key-binding
+// proof before any recovery write is attempted.
+func verifyRecoveryBinding(o *opened, actual string, proof []byte) error {
+	box, err := o.process.Vault()
+	if err != nil {
+		return ErrBinding
+	}
+	want, err := box.Fingerprint(o.process.InstallationID)
+	if err != nil || actual != o.process.InstallationID || subtle.ConstantTimeCompare(proof, want[:]) != 1 {
+		return ErrBinding
+	}
+	return nil
+}
+
+// applyRecovery advances the operator epoch, replaces the password encoding
+// and revokes every session inside the caller's transaction.
+func applyRecovery(ctx context.Context, tx *sql.Tx, id int64, encoded []byte) (epoch, now, revoked int64, err error) {
+	var enabled bool
+	if tx.QueryRowContext(ctx, `SELECT session_epoch,enabled FROM space.operators WHERE id=$1 FOR UPDATE`, id).Scan(&epoch, &enabled) != nil || !enabled || epoch == math.MaxInt64 {
+		return 0, 0, 0, ErrOperator
+	}
+	if tx.QueryRowContext(ctx, `SELECT space.clock_ns()`).Scan(&now) != nil || now <= 0 {
+		return 0, 0, 0, ErrDatabase
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE space.operators SET password_encoding=$2,session_epoch=$3,updated_at=greatest(updated_at+1,$4) WHERE id=$1`, id, string(encoded), epoch+1, now); err != nil {
+		return 0, 0, 0, ErrDatabase
+	}
+	changed, err := tx.ExecContext(ctx, `UPDATE space.operator_sessions SET revoked_at=coalesce(revoked_at,$2) WHERE operator_id=$1`, id, now)
+	if err != nil {
+		return 0, 0, 0, ErrDatabase
+	}
+	revoked, err = changed.RowsAffected()
+	if err != nil {
+		return 0, 0, 0, ErrDatabase
+	}
+	return epoch, now, revoked, nil
 }

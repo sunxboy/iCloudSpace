@@ -115,6 +115,34 @@ func (e *Engine) Recover(ctx context.Context) error {
 		}
 	}
 }
+
+// markAttemptUnknown records a claimed/unknown attempt (and its slot) as
+// unknown inside the pause transaction. A missing attempt is not an error.
+func (e *Engine) markAttemptUnknown(ctx context.Context, tx *sql.Tx, source, attempt int64, code string) error {
+	a, err := readAttempt(tx.QueryRowContext(ctx, `SELECT `+attemptColumns+` FROM space.creation_attempts WHERE source_id=$1 AND id=$2 FOR UPDATE`, source, attempt))
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if err == nil && (a.State == "claimed" || a.State == "unknown") {
+		var operation any
+		var exists bool
+		if a.OperationKey != "" {
+			if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM space.address_operations WHERE source_id=$1 AND operation_key=$2 AND owner_key=$3 AND kind='create')`, source, a.OperationKey, a.OwnerKey).Scan(&exists); err != nil {
+				return storage(ctx)
+			}
+			if exists {
+				operation = a.OperationKey
+			}
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE space.creation_attempts SET state='unknown',operation_key=COALESCE(operation_key,$3),error_code=$4 WHERE source_id=$1 AND id=$2`, source, attempt, operation, safeCode(code)); err != nil {
+			return storage(ctx)
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE space.creation_slots SET state='unknown' WHERE source_id=$1 AND policy_revision=$2 AND scheduled_for=$3 AND state='claimed'`, source, a.PolicyRevision, a.ScheduledFor); err != nil {
+			return storage(ctx)
+		}
+	}
+	return nil
+}
 func (e *Engine) pause(ctx context.Context, source, attempt int64, code string) error {
 	tx, err := e.begin(ctx)
 	if err != nil {
@@ -140,27 +168,8 @@ func (e *Engine) pause(ctx context.Context, source, attempt int64, code string) 
 		return storage(ctx)
 	}
 	if attempt > 0 {
-		a, err := readAttempt(tx.QueryRowContext(ctx, `SELECT `+attemptColumns+` FROM space.creation_attempts WHERE source_id=$1 AND id=$2 FOR UPDATE`, source, attempt))
-		if err != nil && !errors.Is(err, ErrNotFound) {
+		if err = e.markAttemptUnknown(ctx, tx, source, attempt, code); err != nil {
 			return err
-		}
-		if err == nil && (a.State == "claimed" || a.State == "unknown") {
-			var operation any
-			var exists bool
-			if a.OperationKey != "" {
-				if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM space.address_operations WHERE source_id=$1 AND operation_key=$2 AND owner_key=$3 AND kind='create')`, source, a.OperationKey, a.OwnerKey).Scan(&exists); err != nil {
-					return storage(ctx)
-				}
-				if exists {
-					operation = a.OperationKey
-				}
-			}
-			if _, err = tx.ExecContext(ctx, `UPDATE space.creation_attempts SET state='unknown',operation_key=COALESCE(operation_key,$3),error_code=$4 WHERE source_id=$1 AND id=$2`, source, attempt, operation, safeCode(code)); err != nil {
-				return storage(ctx)
-			}
-			if _, err = tx.ExecContext(ctx, `UPDATE space.creation_slots SET state='unknown' WHERE source_id=$1 AND policy_revision=$2 AND scheduled_for=$3 AND state='claimed'`, source, a.PolicyRevision, a.ScheduledFor); err != nil {
-				return storage(ctx)
-			}
 		}
 	}
 	if err = event(ctx, tx, source, "", "creation_paused", "failed", code, now); err != nil {

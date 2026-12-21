@@ -89,20 +89,9 @@ func (o *operation) nativeCandidate(ctx context.Context, route mailout.Route, e 
 		if e.CandidateUIDValidity != 0 && epoch != e.CandidateUIDValidity {
 			return mailout.ErrReference
 		}
-		var ids []uint32
-		if e.CandidateID != "" {
-			guid, ok := canonicalGUID(e.CandidateID)
-			folder, uid, valid := apple.MailGUID(guid)
-			if !ok || !valid || !same(folder, "Drafts") {
-				return mailout.ErrReference
-			}
-			ids = []uint32{uid}
-		} else {
-			var searchErr error
-			ids, searchErr = lease.SearchHeader(ctx, epoch, "Subject", e.Nonce, 4)
-			if searchErr != nil {
-				return searchErr
-			}
+		ids, idsErr := candidateSearchIDs(ctx, lease, epoch, e)
+		if idsErr != nil {
+			return idsErr
 		}
 		for _, uid := range ids {
 			var parsed *content.Message
@@ -114,31 +103,8 @@ func (o *operation) nativeCandidate(ctx context.Context, route mailout.Route, e 
 			if readErr != nil {
 				return readErr
 			}
-			if parsed == nil || !parsed.Complete || !parsed.HeaderComplete || !parsed.BodyComplete || len(parsed.Attachments) != 0 {
-				continue
-			}
-			message, parseErr := mail.ReadMessage(bytes.NewReader(parsed.RawHeader))
-			if parseErr != nil {
-				continue
-			}
-			h := textproto.MIMEHeader(message.Header)
-			if !nonceMatch(h, e.Nonce) || !exactAddress(h, "From", route.ProviderFrom) || !exactAddress(h, "To", route.Alias) || !exactAddress(h, "Reply-To", route.Recipient) || len(h.Values("Cc")) != 0 || len(h.Values("Bcc")) != 0 {
-				continue
-			}
-			rejected := false
-			for k := range h {
-				if strings.HasPrefix(strings.ToLower(k), "resent-") {
-					rejected = true
-				}
-			}
-			if rejected {
-				continue
-			}
-			if e.Draft != nil && (!draftMarker(h, e.Nonce) || strings.TrimSpace(parsed.Text) != strings.TrimSpace(e.Draft.Text)) {
-				continue
-			}
-			id := messageID(h)
-			if id == "" || e.CandidateMessageID != "" && e.CandidateMessageID != id {
+			id, matches := parsedCandidateID(parsed, route, e)
+			if !matches {
 				continue
 			}
 			if found {
@@ -155,31 +121,96 @@ func (o *operation) nativeCandidate(ctx context.Context, route mailout.Route, e 
 	// SMTP submits this verified IMAP MIME directly. Only the legacy WebMail
 	// draft sender needs a second proof that its WebMail draft GUID is visible.
 	if err == nil && found && !o.usesSMTP() {
-		client, clientErr := o.client()
-		if clientErr != nil {
-			return candidate, false, clientErr
-		}
-		guid, ok := canonicalGUID(candidate.ID)
-		if !ok {
-			return candidate, false, mailout.ErrReference
-		}
-		message, readErr := client.MailGet(ctx, guid)
-		if readErr != nil {
-			return candidate, false, o.checkpoint(ctx, readErr)
-		}
-		header, headerErr := headers(message)
-		if headerErr != nil || !nonceMatch(header, e.Nonce) || messageID(header) != candidate.MessageID || !exactAddress(header, "From", route.ProviderFrom) || !exactAddress(header, "To", route.Alias) || !exactAddress(header, "Reply-To", route.Recipient) {
-			return candidate, false, mailout.ErrReference
-		}
-		epoch, epochErr := client.MailUIDValidity(ctx, "Drafts")
-		if epochErr != nil {
-			return candidate, false, o.checkpoint(ctx, epochErr)
-		}
-		if epoch != candidate.UIDValidity {
-			return candidate, false, mailout.ErrReference
+		if verifyErr := o.verifyWebMailCandidate(ctx, route, e, candidate); verifyErr != nil {
+			return candidate, false, verifyErr
 		}
 	}
 	return
+}
+
+// candidateSearchIDs resolves the exact candidate UID from its GUID, or
+// searches by nonce subject when no candidate identity is recorded yet.
+func candidateSearchIDs(ctx context.Context, lease *upstream.Lease, epoch uint32, e mailout.Evidence) ([]uint32, error) {
+	if e.CandidateID != "" {
+		guid, ok := canonicalGUID(e.CandidateID)
+		folder, uid, valid := apple.MailGUID(guid)
+		if !ok || !valid || !same(folder, "Drafts") {
+			return nil, mailout.ErrReference
+		}
+		return []uint32{uid}, nil
+	}
+	return lease.SearchHeader(ctx, epoch, "Subject", e.Nonce, 4)
+}
+
+// candidateHeaderMatches is the exact draft identity: nonce subject and the
+// provider/alias/recipient address triple, with no Cc/Bcc widening.
+func candidateHeaderMatches(h textproto.MIMEHeader, route mailout.Route, e mailout.Evidence) bool {
+	return nonceMatch(h, e.Nonce) && exactAddress(h, "From", route.ProviderFrom) &&
+		exactAddress(h, "To", route.Alias) && exactAddress(h, "Reply-To", route.Recipient) &&
+		len(h.Values("Cc")) == 0 && len(h.Values("Bcc")) == 0
+}
+
+func hasResentHeader(h textproto.MIMEHeader) bool {
+	for k := range h {
+		if strings.HasPrefix(strings.ToLower(k), "resent-") {
+			return true
+		}
+	}
+	return false
+}
+
+// parsedCandidateID returns the Message-ID only for a complete parsed draft
+// whose headers, draft marker/text and recorded Message-ID all match the
+// evidence. Any mismatch is a non-match, never a partial acceptance.
+func parsedCandidateID(parsed *content.Message, route mailout.Route, e mailout.Evidence) (string, bool) {
+	if parsed == nil || !parsed.Complete || !parsed.HeaderComplete || !parsed.BodyComplete || len(parsed.Attachments) != 0 {
+		return "", false
+	}
+	message, parseErr := mail.ReadMessage(bytes.NewReader(parsed.RawHeader))
+	if parseErr != nil {
+		return "", false
+	}
+	h := textproto.MIMEHeader(message.Header)
+	if !candidateHeaderMatches(h, route, e) || hasResentHeader(h) {
+		return "", false
+	}
+	if e.Draft != nil && (!draftMarker(h, e.Nonce) || strings.TrimSpace(parsed.Text) != strings.TrimSpace(e.Draft.Text)) {
+		return "", false
+	}
+	id := messageID(h)
+	if id == "" || e.CandidateMessageID != "" && e.CandidateMessageID != id {
+		return "", false
+	}
+	return id, true
+}
+
+// verifyWebMailCandidate is the legacy WebMail second proof: the same draft
+// GUID must be visible with matching headers in the same UID epoch.
+func (o *operation) verifyWebMailCandidate(ctx context.Context, route mailout.Route, e mailout.Evidence, candidate mailout.Candidate) error {
+	client, clientErr := o.client()
+	if clientErr != nil {
+		return clientErr
+	}
+	guid, ok := canonicalGUID(candidate.ID)
+	if !ok {
+		return mailout.ErrReference
+	}
+	message, readErr := client.MailGet(ctx, guid)
+	if readErr != nil {
+		return o.checkpoint(ctx, readErr)
+	}
+	header, headerErr := headers(message)
+	if headerErr != nil || !nonceMatch(header, e.Nonce) || messageID(header) != candidate.MessageID || !exactAddress(header, "From", route.ProviderFrom) || !exactAddress(header, "To", route.Alias) || !exactAddress(header, "Reply-To", route.Recipient) {
+		return mailout.ErrReference
+	}
+	epoch, epochErr := client.MailUIDValidity(ctx, "Drafts")
+	if epochErr != nil {
+		return o.checkpoint(ctx, epochErr)
+	}
+	if epoch != candidate.UIDValidity {
+		return mailout.ErrReference
+	}
+	return nil
 }
 
 type seedMailboxHint struct {

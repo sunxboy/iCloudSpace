@@ -17,14 +17,9 @@ import (
 	"icloudspace/internal/sourceguard"
 )
 
-func New(ctx context.Context, db *sql.DB, installation string, guards *sourceguard.Registry, creator Creator, provider func(int64) addresses.Provider, options Options) (*Engine, error) {
-	if db == nil || installation == "" || guards == nil || creator == nil || provider == nil {
-		return nil, ErrInvalid
-	}
-	var actual string
-	if err := db.QueryRowContext(ctx, `SELECT installation_id FROM space.installation WHERE singleton`).Scan(&actual); err != nil || actual != installation {
-		return nil, ErrInstallation
-	}
+// normalizeOptions fills zero-value defaults; range validation is
+// validOptions, applied after normalization in New.
+func normalizeOptions(options Options) Options {
 	if options.Clock == nil {
 		options.Clock = func() int64 { return time.Now().UnixNano() }
 	}
@@ -49,7 +44,23 @@ func New(ctx context.Context, db *sql.DB, installation string, guards *sourcegua
 	if options.Logger == nil {
 		options.Logger = slog.Default()
 	}
-	if options.Workers < 1 || options.Workers > 16 || options.PollInterval <= 0 || options.OperationTimeout <= 0 || options.OverdueGrace < 0 || options.CredentialProfile != "mailbox" && options.CredentialProfile != "api_key_only" {
+	return options
+}
+func validOptions(options Options) bool {
+	return options.Workers >= 1 && options.Workers <= 16 && options.PollInterval > 0 &&
+		options.OperationTimeout > 0 && options.OverdueGrace >= 0 &&
+		(options.CredentialProfile == "mailbox" || options.CredentialProfile == "api_key_only")
+}
+func New(ctx context.Context, db *sql.DB, installation string, guards *sourceguard.Registry, creator Creator, provider func(int64) addresses.Provider, options Options) (*Engine, error) {
+	if db == nil || installation == "" || guards == nil || creator == nil || provider == nil {
+		return nil, ErrInvalid
+	}
+	var actual string
+	if err := db.QueryRowContext(ctx, `SELECT installation_id FROM space.installation WHERE singleton`).Scan(&actual); err != nil || actual != installation {
+		return nil, ErrInstallation
+	}
+	options = normalizeOptions(options)
+	if !validOptions(options) {
 		return nil, ErrInvalid
 	}
 	return &Engine{db: db, installation: installation, guards: guards, creator: creator, provider: provider, options: options, active: map[int64]bool{}, wake: make(chan struct{}, 1)}, nil

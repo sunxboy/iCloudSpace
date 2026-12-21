@@ -111,13 +111,33 @@ export function Tip({ label, children, enabled = true }: { label: string; childr
   return <Tooltip open={enabled && open} onOpenChange={next => setOpen(enabled && next)}><TooltipTrigger asChild>{children}</TooltipTrigger>{enabled && <TooltipContent side="right" sideOffset={10}>{label}</TooltipContent>}</Tooltip>
 }
 export function TooltipProvider({ children }: { children: ReactNode }) { return <ShadcnTooltipProvider delayDuration={320} skipDelayDuration={100}>{children}</ShadcnTooltipProvider> }
-export function Alert({ error, children, tone, diagnostics, context, attention = error ? 'notify' : 'none', title, actions }: { error?: any; children?: ReactNode; tone?: string; diagnostics?: FeedbackDiagnostics; context?: FeedbackContext; attention?: 'focus' | 'notify' | 'none'; title?: string; actions?: ReactNode }) {
-  const surface = useRef<HTMLDivElement>(null), noticed = useRef(''), id = useId(), toast = useToast(), reduced = useReducedMotion()
-  const controlled = error instanceof ControlError
-  const uncertain = controlled && (error.outcome === 'unknown' || /UNKNOWN|UNSETTLED|UNCONFIRMED/.test(error.code))
-  tone ??= error && !uncertain ? 'danger' : uncertain ? 'warning' : 'info'
-  const message = error ? feedbackMessage(error, context) : null
-  const detail = diagnostics ?? feedbackDetails(error)
+function alertUncertain(error: any): boolean {
+  return error instanceof ControlError && (error.outcome === 'unknown' || /UNKNOWN|UNSETTLED|UNCONFIRMED/.test(error.code))
+}
+function alertIcon(tone: string) {
+  return tone === 'danger' ? AlertCircle : tone === 'warning' ? TriangleAlert : tone === 'success' ? CircleCheck : Info
+}
+function AlertDiagnostics({ detail }: { detail: FeedbackDiagnostics }) {
+  return <details className="operation-details"><summary>查看诊断详情</summary><div className="system-alert-request">{detail.code && <><span>诊断码</span><code>{detail.code}</code></>}{detail.providerCode && <><span>服务商代码</span><code>{detail.providerCode}</code></>}{detail.httpStatus && <><span>HTTP 状态</span><code>{detail.httpStatus}</code></>}{detail.requestId && <><span>请求编号</span><code>{detail.requestId}</code></>}</div></details>
+}
+function alertClips(node: HTMLElement) {
+  const clips = [{ top: 76, left: 0, right: innerWidth, bottom: innerHeight }]
+  for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+    const style = getComputedStyle(parent)
+    if (/(auto|scroll|hidden|clip)/.test(style.overflow + style.overflowY)) clips.push(parent.getBoundingClientRect())
+  }
+  return clips
+}
+/** Attention side effect for Alert: focus the surface, or toast a
+ * "view prompt" action when it is clipped out of view. Each distinct
+ * feedback signature is noticed once; a surface inside a closed-over
+ * dialog never steals attention from that dialog. */
+function useAlertAttention(surface: { current: HTMLDivElement | null }, deps: {
+  error?: any; message: string | null; children?: ReactNode
+  attention: 'focus' | 'notify' | 'none'; id: string
+}) {
+  const noticed = useRef(''), toast = useToast(), reduced = useReducedMotion()
+  const { error, message, children, attention, id } = deps
   useEffect(() => {
     const node = surface.current
     if (!node || attention === 'none') return
@@ -131,21 +151,34 @@ export function Alert({ error, children, tone, diagnostics, context, attention =
       noticed.current = signature
       const reveal = () => { if (node.isConnected) { node.scrollIntoView({ block: 'nearest', behavior: reduced ? 'auto' : 'smooth' }); node.focus({ preventScroll: true }) } }
       if (attention === 'focus') { reveal(); return }
-      const clips = [{ top: 76, left: 0, right: innerWidth, bottom: innerHeight }]
-      for (let parent = node.parentElement; parent; parent = parent.parentElement) {
-        const style = getComputedStyle(parent)
-        if (/(auto|scroll|hidden|clip)/.test(style.overflow + style.overflowY)) clips.push(parent.getBoundingClientRect())
-      }
-      if (!feedbackIsVisible(node.getBoundingClientRect(), clips)) toast('当前区域有一项需要处理的提示。', 'error', { key: 'alert-' + id + signature, action: { label: '查看提示', run: reveal } })
+      if (!feedbackIsVisible(node.getBoundingClientRect(), alertClips(node))) toast('当前区域有一项需要处理的提示。', 'error', { key: 'alert-' + id + signature, action: { label: '查看提示', run: reveal } })
     })
     return () => cancelAnimationFrame(frame)
   }, [error, message, children, attention, id, toast, reduced])
+}
+function alertPresentation(error: any, tone: string | undefined, title: string | undefined): { tone: string; heading: string | null } {
+  const uncertain = alertUncertain(error)
+  return {
+    tone: tone ?? (error && !uncertain ? 'danger' : uncertain ? 'warning' : 'info'),
+    heading: title || (error ? uncertain ? '结果待确认' : '操作未完成' : null),
+  }
+}
+function AlertBody({ id, heading, message, children, detail }: { id: string; heading: string | null; message: string | null; children?: ReactNode; detail?: FeedbackDiagnostics }) {
+  return <AlertDescription>{heading && <div id={id} className="system-alert-title">{heading}</div>}<div className="system-alert-message">{message || children}</div>{message && children && <div className="system-alert-context">{children}</div>}{detail && <AlertDiagnostics detail={detail} />}</AlertDescription>
+}
+export function Alert({ error, children, tone, diagnostics, context, attention = error ? 'notify' : 'none', title, actions }: { error?: any; children?: ReactNode; tone?: string; diagnostics?: FeedbackDiagnostics; context?: FeedbackContext; attention?: 'focus' | 'notify' | 'none'; title?: string; actions?: ReactNode }) {
+  const surface = useRef<HTMLDivElement>(null), id = useId()
+  const presentation = alertPresentation(error, tone, title)
+  tone = presentation.tone
+  const message = error ? feedbackMessage(error, context) : null
+  const detail = diagnostics ?? feedbackDetails(error)
+  useAlertAttention(surface, { error, message, children, attention, id })
   if (!error && !children) return null
-  const heading = title || (error ? uncertain ? '结果待确认' : '操作未完成' : null)
-  const Icon = tone === 'danger' ? AlertCircle : tone === 'warning' ? TriangleAlert : tone === 'success' ? CircleCheck : Info
+  const heading = presentation.heading
+  const Icon = alertIcon(tone)
   return <ShadcnAlert ref={surface} tabIndex={-1} aria-labelledby={heading ? id : undefined} role={tone === 'danger' ? 'alert' : 'status'} className="system-alert" data-tone={tone} data-has-actions={Boolean(actions) || undefined}>
     <span className="system-alert-icon" aria-hidden="true"><Icon /></span>
-    <AlertDescription>{heading && <div id={id} className="system-alert-title">{heading}</div>}<div className="system-alert-message">{message || children}</div>{message && children && <div className="system-alert-context">{children}</div>}{detail && <details className="operation-details"><summary>查看诊断详情</summary><div className="system-alert-request">{detail.code && <><span>诊断码</span><code>{detail.code}</code></>}{detail.providerCode && <><span>服务商代码</span><code>{detail.providerCode}</code></>}{detail.httpStatus && <><span>HTTP 状态</span><code>{detail.httpStatus}</code></>}{detail.requestId && <><span>请求编号</span><code>{detail.requestId}</code></>}</div></details>}</AlertDescription>
+    <AlertBody id={id} heading={heading} message={message} detail={detail}>{children}</AlertBody>
     {actions && <div className="system-alert-actions">{actions}</div>}
   </ShadcnAlert>
 }
@@ -169,13 +202,17 @@ type ToastOptions = { key?: string; action?: { label: string; run: () => void };
 type ToastFn = (message: string, tone?: 'success' | 'error' | 'info', options?: ToastOptions) => void
 const ToastContext = createContext<ToastFn>(() => {})
 type ToastItem = ToastOptions & { id: number; message: string; tone: string }
+function ToastContent({ item, dismiss, setExpanded }: { item: ToastItem; dismiss: () => void; setExpanded: (open: boolean) => void }) {
+  const Icon = item.tone === 'success' ? Check : item.tone === 'info' ? Info : AlertCircle
+  return <><Icon size={16} /><div className="toast-content"><span>{item.message}</span>{item.action && <Button variant="link" size="sm" onClick={() => { item.action?.run(); dismiss() }}>{item.action.label}</Button>}{item.details && <details className="operation-details" onToggle={event => setExpanded(event.currentTarget.open)}><summary>查看错误详情</summary><code>{item.details.code}</code>{item.details.requestId && <code>请求编号：{item.details.requestId}</code>}</details>}</div></>
+}
 function ToastMessage({ item, dismiss }: { item: ToastItem; dismiss: () => void }) {
   const reduced = useReducedMotion()
   const present = useIsPresent()
   const [hovered, setHovered] = useState(false), [focused, setFocused] = useState(false), [expanded, setExpanded] = useState(false)
   const close = useRef(dismiss); close.current = dismiss
   useEffect(() => { if (hovered || focused || expanded) return; const timer = setTimeout(() => close.current(), item.tone === 'error' || item.action ? 8000 : 3500); return () => clearTimeout(timer) }, [item.id, item.tone, item.action, hovered, focused, expanded])
-  return <m.div layout={reduced ? false : 'position'} className={cn('toast', `toast-${item.tone}`)} role={item.tone === 'error' ? 'alert' : 'status'} onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)} onFocusCapture={() => setFocused(true)} onBlurCapture={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false) }} inert={!present || undefined} aria-hidden={!present || undefined} initial={reduced ? false : { opacity: 0, x: 18, y: 4 }} animate={{ opacity: 1, x: 0, y: 0 }} exit={{ opacity: 0, x: reduced ? 0 : 12, transition: { duration: reduced ? 0 : motionTiming.exit } }} transition={{ duration: reduced ? 0 : motionTiming.content, ease: motionEase }}>{item.tone === 'success' ? <Check size={16} /> : item.tone === 'info' ? <Info size={16} /> : <AlertCircle size={16} />}<div className="toast-content"><span>{item.message}</span>{item.action && <Button variant="link" size="sm" onClick={() => { item.action?.run(); dismiss() }}>{item.action.label}</Button>}{item.details && <details className="operation-details" onToggle={event => setExpanded(event.currentTarget.open)}><summary>查看错误详情</summary><code>{item.details.code}</code>{item.details.requestId && <code>请求编号：{item.details.requestId}</code>}</details>}</div><Button variant="ghost" size="icon-xs" aria-label="关闭提示" onClick={dismiss}><X size={14} /></Button></m.div>
+  return <m.div layout={reduced ? false : 'position'} className={cn('toast', `toast-${item.tone}`)} role={item.tone === 'error' ? 'alert' : 'status'} onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)} onFocusCapture={() => setFocused(true)} onBlurCapture={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false) }} inert={!present || undefined} aria-hidden={!present || undefined} initial={reduced ? false : { opacity: 0, x: 18, y: 4 }} animate={{ opacity: 1, x: 0, y: 0 }} exit={{ opacity: 0, x: reduced ? 0 : 12, transition: { duration: reduced ? 0 : motionTiming.exit } }} transition={{ duration: reduced ? 0 : motionTiming.content, ease: motionEase }}><ToastContent item={item} dismiss={dismiss} setExpanded={setExpanded} /><Button variant="ghost" size="icon-xs" aria-label="关闭提示" onClick={dismiss}><X size={14} /></Button></m.div>
 }
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([])

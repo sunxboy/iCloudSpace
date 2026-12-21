@@ -66,9 +66,8 @@ func (s *session) Fetch(w *imapserver.FetchWriter, set imap.NumSet, options *ima
 			continue
 		} // expunges are delivered at the permitted poll boundary
 		meta := rows[0]
-		needsBody := options.RFC822Size || options.Envelope || options.BodyStructure != nil || len(options.BodySection)+len(options.BinarySection)+len(options.BinarySectionSize) > 0
 		var raw *mailview.Raw
-		if needsBody {
+		if fetchNeedsBody(options) {
 			raw, e = s.service.views.IMAPRaw(s.ctx, lease, uid)
 			if e != nil {
 				return cancelled(s.ctx)
@@ -84,6 +83,14 @@ func (s *session) Fetch(w *imapserver.FetchWriter, set imap.NumSet, options *ima
 	}
 	return nil
 }
+
+// fetchNeedsBody reports whether any requested item requires the raw
+// message bytes rather than metadata alone.
+func fetchNeedsBody(options *imap.FetchOptions) bool {
+	return options.RFC822Size || options.Envelope || options.BodyStructure != nil ||
+		len(options.BodySection)+len(options.BinarySection)+len(options.BinarySectionSize) > 0
+}
+
 func rawReader(raw *mailview.Raw) *io.SectionReader {
 	return io.NewSectionReader(raw.Reader, 0, raw.ByteSize)
 }
@@ -131,6 +138,22 @@ func writeMessage(w *imapserver.FetchWriter, seq, uid uint32, meta mailview.Meta
 	if options.BodyStructure != nil {
 		response.WriteBodyStructure(imapserver.ExtractBodyStructure(rawReader(raw)))
 	}
+	if e := writeBodySections(response, raw, options); e != nil {
+		return e
+	}
+	if e := writeBinarySections(response, raw, options); e != nil {
+		return e
+	}
+	for _, item := range options.BinarySectionSize {
+		data := imapserver.ExtractBinarySection(rawReader(raw), &imap.FetchItemBinarySection{Part: item.Part})
+		response.WriteBinarySectionSize(item, uint32(len(data)))
+	}
+	return response.Close()
+}
+
+// writeBodySections writes each requested BODY section, streaming the whole
+// message directly when the full body is requested without header filters.
+func writeBodySections(response *imapserver.FetchResponseWriter, raw *mailview.Raw, options *imap.FetchOptions) error {
 	for _, item := range options.BodySection {
 		if len(item.Part) == 0 && item.Specifier == imap.PartSpecifierNone && len(item.HeaderFields)+len(item.HeaderFieldsNot) == 0 {
 			offset, size := bounds(raw.ByteSize, item.Partial)
@@ -149,6 +172,10 @@ func writeMessage(w *imapserver.FetchWriter, seq, uid uint32, meta mailview.Meta
 			return e
 		}
 	}
+	return nil
+}
+
+func writeBinarySections(response *imapserver.FetchResponseWriter, raw *mailview.Raw, options *imap.FetchOptions) error {
 	for _, item := range options.BinarySection {
 		copyItem := *item
 		copyItem.Partial = nil
@@ -159,9 +186,5 @@ func writeMessage(w *imapserver.FetchWriter, seq, uid uint32, meta mailview.Meta
 			return e
 		}
 	}
-	for _, item := range options.BinarySectionSize {
-		data := imapserver.ExtractBinarySection(rawReader(raw), &imap.FetchItemBinarySection{Part: item.Part})
-		response.WriteBinarySectionSize(item, uint32(len(data)))
-	}
-	return response.Close()
+	return nil
 }

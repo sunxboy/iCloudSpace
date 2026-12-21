@@ -54,6 +54,78 @@ function csvCell(line: string): string {
   }
   return value
 }
+
+/** Stateful validator for one export stream: exact CSV header, strictly
+ * increasing selected ids, and a typed terminal record proving the count
+ * (and, outside copy format, that every selected id was delivered). */
+class ExportStreamValidator {
+  header: boolean
+  terminal = false
+  count = 0n
+  private previous = 0n
+  private pending = ''
+  constructor(
+    private readonly kind: CredentialExportKind,
+    private readonly format: CredentialExportFormat,
+    private readonly copyFormat: boolean,
+    private readonly selection?: Set<string>,
+  ) { this.header = format !== 'csv' }
+  get complete(): boolean { return this.header && this.terminal && this.pending === '' }
+  accept(text: string): void {
+    this.pending += text
+    let newline: number
+    while ((newline = this.pending.indexOf('\n')) >= 0) {
+      const next = this.pending.slice(0, newline); this.pending = this.pending.slice(newline + 1); this.line(next)
+    }
+    if (this.pending.length > maxLine) throw new Error()
+  }
+  private line(text: string): void {
+    if (text.endsWith('\r')) text = text.slice(0, -1)
+    if (text.length > maxLine || this.terminal || !text) throw new Error()
+    if (!this.header) { if (text !== 'credential_record_json') throw new Error(); this.header = true; return }
+    const record = object(JSON.parse(this.format === 'csv' ? csvCell(text) : text))
+    const allowed = record.type === 'complete' ? ['type', 'version', 'kind', 'count'] : ['type', 'version', 'kind', 'address_id', 'source_id', 'address', 'generation', 'api', 'bundle', ...(this.copyFormat ? ['links'] : [])]
+    if (Object.keys(record).some(key => !allowed.includes(key))) throw new Error()
+    if (record.version !== 1 || record.kind !== this.kind) throw new Error()
+    if (record.type === 'complete') { this.completeRecord(record); return }
+    if (record.type !== 'credential') throw new Error()
+    this.credentialRecord(record)
+    this.count++
+  }
+  private completeRecord(record: Record<string, unknown>): void {
+    if (typeof record.count !== 'string' || !/^(0|[1-9][0-9]*)$/.test(record.count) || BigInt(record.count) !== this.count || !this.copyFormat && this.selection?.size || record.api !== undefined || record.bundle !== undefined) throw new Error()
+    this.terminal = true
+  }
+  private credentialRecord(record: Record<string, unknown>): void {
+    const id = decodeIdentifier(record.address_id), source = decodeIdentifier(record.source_id), generation = decodeIdentifier(record.generation)
+    if (BigInt(id) <= this.previous || this.selection && !this.selection.delete(id)) throw new Error()
+    this.previous = BigInt(id)
+    if (typeof record.address !== 'string' || !record.address || /[\x00-\x20]/.test(record.address)) throw new Error()
+    const decoded: CredentialExportRow = { type: 'credential', version: 1, kind: this.kind, address_id: id, source_id: source, address: record.address, generation }
+    if (this.kind === 'api_key') this.apiRecord(record, decoded)
+    else {
+      if (record.api !== undefined) throw new Error()
+      decoded.bundle = decodeCredentialBundle(record.bundle)
+    }
+    this.linksRecord(record)
+  }
+  private apiRecord(record: Record<string, unknown>, decoded: CredentialExportRow): void {
+    if (record.bundle !== undefined) throw new Error()
+    const api = object(record.api), key = secret(api.key)
+    if (!Array.isArray(api.purposes) || api.purposes.length < 1 || api.purposes.length > 4 || api.purposes.some(value => typeof value !== 'string' || !purposes.has(value)) || new Set(api.purposes).size !== api.purposes.length) throw new Error()
+    decoded.api = { key, purposes: api.purposes as string[] }
+  }
+  private linksRecord(record: Record<string, unknown>): void {
+    if (this.copyFormat && this.kind === 'api_key') {
+      const links = object(record.links)
+      if (Object.keys(links).length !== 3) throw new Error()
+      for (const name of ['otp', 'recent', 'raw']) {
+        if (typeof links[name] !== 'string') throw new Error()
+        credentialCopyURL(links[name], 'https://copy.invalid')
+      }
+    } else if (record.links !== undefined) throw new Error()
+  }
+}
 /** One explicit request. No download is returned until EOF and the typed
  * terminal record prove completion; cancellation/failure never fetches again. */
 export class CredentialExportsModel {
@@ -70,53 +142,10 @@ export class CredentialExportsModel {
     }
     const reader = response.body.getReader(), decoder = new TextDecoder('utf-8', { fatal: true })
     const parts: Uint8Array<ArrayBuffer>[] = []
-    let pending = '', header = format !== 'csv', terminal = false, count = 0n, previous = 0n
+    const validator = new ExportStreamValidator(kind, format, copyFormat, request.selection)
     let canceled = false
     const abort = () => { canceled = true; void reader.cancel().catch(() => {}) }
     signal?.addEventListener('abort', abort, { once: true })
-    const line = (text: string) => {
-      if (text.endsWith('\r')) text = text.slice(0, -1)
-      if (text.length > maxLine || terminal || !text) throw new Error()
-      if (!header) { if (text !== 'credential_record_json') throw new Error(); header = true; return }
-      const record = object(JSON.parse(format === 'csv' ? csvCell(text) : text))
-      const allowed = record.type === 'complete' ? ['type', 'version', 'kind', 'count'] : ['type', 'version', 'kind', 'address_id', 'source_id', 'address', 'generation', 'api', 'bundle', ...(copyFormat ? ['links'] : [])]
-      if (Object.keys(record).some(key => !allowed.includes(key))) throw new Error()
-      if (record.version !== 1 || record.kind !== kind) throw new Error()
-      if (record.type === 'complete') {
-        if (typeof record.count !== 'string' || !/^(0|[1-9][0-9]*)$/.test(record.count) || BigInt(record.count) !== count || !copyFormat && request.selection?.size || record.api !== undefined || record.bundle !== undefined) throw new Error()
-        terminal = true; return
-      }
-      if (record.type !== 'credential') throw new Error()
-      const id = decodeIdentifier(record.address_id), source = decodeIdentifier(record.source_id), generation = decodeIdentifier(record.generation)
-      if (BigInt(id) <= previous || request.selection && !request.selection.delete(id)) throw new Error()
-      previous = BigInt(id)
-      if (typeof record.address !== 'string' || !record.address || /[\x00-\x20]/.test(record.address)) throw new Error()
-      const decoded: CredentialExportRow = { type: 'credential', version: 1, kind, address_id: id, source_id: source, address: record.address, generation }
-      if (kind === 'api_key') {
-        if (record.bundle !== undefined) throw new Error()
-        const api = object(record.api), key = secret(api.key)
-        if (!Array.isArray(api.purposes) || api.purposes.length < 1 || api.purposes.length > 4 || api.purposes.some(value => typeof value !== 'string' || !purposes.has(value)) || new Set(api.purposes).size !== api.purposes.length) throw new Error()
-        decoded.api = { key, purposes: api.purposes as string[] }
-      } else {
-        if (record.api !== undefined) throw new Error()
-        decoded.bundle = decodeCredentialBundle(record.bundle)
-      }
-      if (copyFormat && kind === 'api_key') {
-        const links = object(record.links)
-        if (Object.keys(links).length !== 3) throw new Error()
-        for (const name of ['otp', 'recent', 'raw']) {
-          if (typeof links[name] !== 'string') throw new Error()
-          credentialCopyURL(links[name], 'https://copy.invalid')
-        }
-      } else if (record.links !== undefined) throw new Error()
-      count++
-    }
-    const accept = (text: string) => {
-      pending += text
-      let newline: number
-      while ((newline = pending.indexOf('\n')) >= 0) { const next = pending.slice(0, newline); pending = pending.slice(newline + 1); line(next) }
-      if (pending.length > maxLine) throw new Error()
-    }
     try {
       for (;;) {
         if (signal?.aborted || canceled) throw new TransportError('aborted', context)
@@ -126,11 +155,11 @@ export class CredentialExportsModel {
         if (chunk.done) break
         if (!(chunk.value instanceof Uint8Array)) throw new InvalidResponseError('credential_export_invalid', context)
         parts.push(new Uint8Array(chunk.value))
-        try { accept(decoder.decode(chunk.value, { stream: true })) } catch { throw new InvalidResponseError('credential_export_invalid', context) }
+        try { validator.accept(decoder.decode(chunk.value, { stream: true })) } catch { throw new InvalidResponseError('credential_export_invalid', context) }
       }
-      try { accept(decoder.decode()) } catch { throw new InvalidResponseError('credential_export_invalid', context) }
-      if (!header || !terminal || pending !== '') throw new InvalidResponseError('credential_export_incomplete', context)
-      return Object.freeze({ kind, format, count: count.toString(), blob: new Blob(parts, { type: expectedType + '; charset=utf-8' }), filename: 'address-credentials.' + format })
+      try { validator.accept(decoder.decode()) } catch { throw new InvalidResponseError('credential_export_invalid', context) }
+      if (!validator.complete) throw new InvalidResponseError('credential_export_incomplete', context)
+      return Object.freeze({ kind, format, count: validator.count.toString(), blob: new Blob(parts, { type: expectedType + '; charset=utf-8' }), filename: 'address-credentials.' + format })
     } catch (error) {
       parts.length = 0
       try { await reader.cancel() } catch { /* no replacement request */ }

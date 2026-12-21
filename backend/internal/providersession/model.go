@@ -272,24 +272,34 @@ func plainChallenge(c challengeDocument) ([]byte, error) {
 	if c.Version != 1 || !scopeValid(c.Scope) || c.OperatorEpoch < 1 || len(c.Token) != 64 || c.SessionRevision < 1 || len(c.Receipts) < 1 || len(c.Receipts) > 24 {
 		return nil, ErrInvalid
 	}
-	seen := make(map[string]bool, len(c.Receipts))
-	for _, r := range c.Receipts {
-		if !requestKey(r.RequestKey) || seen[r.RequestKey] || len(r.ErrorCode) > 80 || len(r.Target) > 64 || len(r.Mode) > 16 {
-			return nil, ErrInvalid
-		}
-		seen[r.RequestKey] = true
-		switch r.Outcome {
-		case Accepted, Rejected, Unknown, NotSent:
-		default:
-			return nil, ErrInvalid
-		}
-		if r.Prepared && r.Outcome != Unknown {
-			return nil, ErrInvalid
-		}
+	if err := validateReceipts(c.Receipts); err != nil {
+		return nil, err
 	}
 	b, err := json.Marshal(c)
 	if err != nil || len(b) > 32<<10 {
 		return nil, ErrInvalid
 	}
 	return b, nil
+}
+
+// validateReceipts checks the per-receipt invariants of a challenge
+// document: unique well-formed request keys, bounded annotation fields, a
+// known outcome, and Prepared only while the outcome is still Unknown.
+func validateReceipts(receipts []ActionReceipt) error {
+	seen := make(map[string]bool, len(receipts))
+	for _, r := range receipts {
+		if !requestKey(r.RequestKey) || seen[r.RequestKey] || len(r.ErrorCode) > 80 || len(r.Target) > 64 || len(r.Mode) > 16 {
+			return ErrInvalid
+		}
+		seen[r.RequestKey] = true
+		switch r.Outcome {
+		case Accepted, Rejected, Unknown, NotSent:
+		default:
+			return ErrInvalid
+		}
+		if r.Prepared && r.Outcome != Unknown {
+			return ErrInvalid
+		}
+	}
+	return nil
 }

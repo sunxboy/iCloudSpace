@@ -54,21 +54,9 @@ func (a *ExternalRegistration) access(w http.ResponseWriter, r *http.Request) (e
 	return externalregistration.Access{}, false
 }
 
-func externalRegistrationBody(w http.ResponseWriter, r *http.Request, query bool) (map[string]string, bool) {
-	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || media != "application/json" {
-		return nil, false
-	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 4097))
-	if err != nil || len(raw) > 4096 || !utf8.Valid(raw) {
-		return nil, false
-	}
-	defer clear(raw)
-	d := json.NewDecoder(bytes.NewReader(raw))
-	first, err := d.Token()
-	if err != nil || first != json.Delim('{') {
-		return nil, false
-	}
+// decodeExternalFields reads the flat string object body, rejecting
+// duplicate, unknown and (for queries) address fields.
+func decodeExternalFields(d *json.Decoder, query bool) (map[string]string, bool) {
 	fields := map[string]string{}
 	for d.More() {
 		key, err := d.Token()
@@ -87,6 +75,28 @@ func externalRegistrationBody(w http.ResponseWriter, r *http.Request, query bool
 			return nil, false
 		}
 		fields[name] = value
+	}
+	return fields, true
+}
+
+func externalRegistrationBody(w http.ResponseWriter, r *http.Request, query bool) (map[string]string, bool) {
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || media != "application/json" {
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4097))
+	if err != nil || len(raw) > 4096 || !utf8.Valid(raw) {
+		return nil, false
+	}
+	defer clear(raw)
+	d := json.NewDecoder(bytes.NewReader(raw))
+	first, err := d.Token()
+	if err != nil || first != json.Delim('{') {
+		return nil, false
+	}
+	fields, ok := decodeExternalFields(d, query)
+	if !ok {
+		return nil, false
 	}
 	if end, err := d.Token(); err != nil || end != json.Delim('}') {
 		return nil, false
@@ -138,35 +148,52 @@ func externalView(d *externalregistration.Delivery) externalRegistrationView {
 	}
 	return out
 }
-func (a *ExternalRegistration) fail(w http.ResponseWriter, err error, source, key string) {
-	status, code, message := 500, "EXTERNAL_REGISTRATION_FAILED", "The local registration could not be completed."
+
+type externalFailure struct {
+	status  int
+	code    string
+	message string
+}
+
+// externalFailureFor maps a registration error to its public problem
+// shape, in priority order. Unmapped errors are a generic 500.
+func externalFailureFor(err error) externalFailure {
 	switch {
 	case errors.Is(err, externalregistration.ErrUnauthorized):
-		status, code, message = 401, "EXTERNAL_REGISTRATION_UNAUTHORIZED", "Deployment registration authorization is required."
+		return externalFailure{401, "EXTERNAL_REGISTRATION_UNAUTHORIZED", "Deployment registration authorization is required."}
 	case errors.Is(err, externalregistration.ErrInvalid) || errors.Is(err, addresses.ErrInvalid):
-		status, code, message = 400, "EXTERNAL_REGISTRATION_INPUT_INVALID", "Check the source, address and original operation key."
+		return externalFailure{400, "EXTERNAL_REGISTRATION_INPUT_INVALID", "Check the source, address and original operation key."}
 	case errors.Is(err, externalregistration.ErrNotFound) || errors.Is(err, addresses.ErrNotFound):
-		status, code, message = 404, "EXTERNAL_REGISTRATION_NOT_FOUND", "The requested registration resource is unavailable."
+		return externalFailure{404, "EXTERNAL_REGISTRATION_NOT_FOUND", "The requested registration resource is unavailable."}
 	case errors.Is(err, externalregistration.ErrUnknown) || errors.Is(err, addressauth.ErrOutcomeUnknown):
-		status, code, message = 503, "EXTERNAL_REGISTRATION_UNKNOWN", "Query the original source and operation key; do not register again."
-	case errors.Is(err, externalregistration.ErrReadOnly) || errors.Is(err, addressauth.ErrReadOnly):
-		status, code, message = 503, "EXTERNAL_REGISTRATION_READ_ONLY", "Local registration writes are currently disabled."
-	case errors.Is(err, addresses.ErrCapacity):
-		status, code, message = 409, "EXTERNAL_REGISTRATION_CAPACITY", "The source's enabled and pending registration capacity is full."
-	case errors.Is(err, externalregistration.ErrQueryOnly):
-		status, code, message = 409, "EXTERNAL_REGISTRATION_QUERY_ONLY", "Query the original registration operation."
-	case errors.Is(err, externalregistration.ErrConflict) || errors.Is(err, addresses.ErrConflict):
-		status, code, message = 409, "EXTERNAL_REGISTRATION_CONFLICT", "The address or original operation conflicts with current state."
+		return externalFailure{503, "EXTERNAL_REGISTRATION_UNKNOWN", "Query the original source and operation key; do not register again."}
 	}
-	p := Problem{Kind: "registration", Code: code, Message: message}
+	return externalFailureState(err)
+}
+func externalFailureState(err error) externalFailure {
+	switch {
+	case errors.Is(err, externalregistration.ErrReadOnly) || errors.Is(err, addressauth.ErrReadOnly):
+		return externalFailure{503, "EXTERNAL_REGISTRATION_READ_ONLY", "Local registration writes are currently disabled."}
+	case errors.Is(err, addresses.ErrCapacity):
+		return externalFailure{409, "EXTERNAL_REGISTRATION_CAPACITY", "The source's enabled and pending registration capacity is full."}
+	case errors.Is(err, externalregistration.ErrQueryOnly):
+		return externalFailure{409, "EXTERNAL_REGISTRATION_QUERY_ONLY", "Query the original registration operation."}
+	case errors.Is(err, externalregistration.ErrConflict) || errors.Is(err, addresses.ErrConflict):
+		return externalFailure{409, "EXTERNAL_REGISTRATION_CONFLICT", "The address or original operation conflicts with current state."}
+	}
+	return externalFailure{500, "EXTERNAL_REGISTRATION_FAILED", "The local registration could not be completed."}
+}
+func (a *ExternalRegistration) fail(w http.ResponseWriter, err error, source, key string) {
+	failure := externalFailureFor(err)
+	p := Problem{Kind: "registration", Code: failure.code, Message: failure.message}
 	if source != "" && key != "" {
 		p.SubmissionKey = key
 		p.Resource = &ResourceRef{Kind: "external_registration", ID: source + ":" + key}
-		if status == 503 && code == "EXTERNAL_REGISTRATION_UNKNOWN" {
+		if failure.status == 503 && failure.code == "EXTERNAL_REGISTRATION_UNKNOWN" {
 			p.Outcome = Unknown
 		}
 	}
-	WriteProblem(w, status, currentMeta(w), p)
+	WriteProblem(w, failure.status, currentMeta(w), p)
 }
 func (a *ExternalRegistration) register(w http.ResponseWriter, r *http.Request) {
 	access, ok := a.access(w, r)

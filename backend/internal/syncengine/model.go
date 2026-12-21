@@ -54,15 +54,21 @@ type Executor struct {
 	sequence uint64
 }
 
-func New(config Config) (*Executor, error) {
-	if config.Registry == nil || config.Slots == nil || config.Accounts == nil || config.Sessions == nil || config.Addresses == nil || config.Intake == nil || config.Pipeline == nil || config.Rounds == nil || config.Intake.Registry != config.Registry || config.Pipeline.Registry != config.Registry || config.Pipeline.Repository != config.Intake || config.Rounds.Registry != config.Registry || config.Rounds.DB != config.Intake.DB {
-		return nil, ErrInvalid
-	}
+// validComposition reports whether every collaborator is present and
+// wired to the same registry, repository and database.
+func validComposition(config Config) bool {
+	return config.Registry != nil && config.Slots != nil && config.Accounts != nil &&
+		config.Sessions != nil && config.Addresses != nil && config.Intake != nil &&
+		config.Pipeline != nil && config.Rounds != nil &&
+		config.Intake.Registry == config.Registry && config.Pipeline.Registry == config.Registry &&
+		config.Pipeline.Repository == config.Intake && config.Rounds.Registry == config.Registry &&
+		config.Rounds.DB == config.Intake.DB
+}
+
+// normalizeConfig fills zero-value defaults; range validation stays in New.
+func normalizeConfig(config Config) Config {
 	if config.RecoveryTimeout == 0 {
 		config.RecoveryTimeout = 3 * time.Second
-	}
-	if config.RecoveryTimeout < time.Millisecond || config.RecoveryTimeout > time.Minute {
-		return nil, ErrInvalid
 	}
 	if config.Clock == nil {
 		config.Clock = time.Now
@@ -70,13 +76,23 @@ func New(config Config) (*Executor, error) {
 	if config.MaxPendingSources == 0 {
 		config.MaxPendingSources = 1024
 	}
-	if config.MaxPendingSources < 1 || config.MaxPendingSources > 10000 {
-		return nil, ErrInvalid
-	}
 	if config.Options == nil {
 		config.Options = func(_ context.Context, source rounds.Source) (Settings, error) {
 			return Settings{Revision: source.Scope.ConfigurationRevision, Mailbox: "INBOX", DirectoryProfile: "mailbox"}, nil
 		}
+	}
+	return config
+}
+func New(config Config) (*Executor, error) {
+	if !validComposition(config) {
+		return nil, ErrInvalid
+	}
+	config = normalizeConfig(config)
+	if config.RecoveryTimeout < time.Millisecond || config.RecoveryTimeout > time.Minute {
+		return nil, ErrInvalid
+	}
+	if config.MaxPendingSources < 1 || config.MaxPendingSources > 10000 {
+		return nil, ErrInvalid
 	}
 	return &Executor{config: config, pending: map[int64]pendingCursor{}}, nil
 }

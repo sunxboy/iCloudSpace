@@ -21,20 +21,31 @@ function RequireSession() {
   }
   return <AppShell />
 }
+/** Only same-site paths survive as a post-login redirect; anything else
+ * (absolute, protocol-relative, or back to /login) lands on /accounts. */
+function safeLoginRedirect(raw: string | null): string {
+  const redirect = raw || '/accounts'
+  return redirect.startsWith('/') && !redirect.startsWith('//') && !redirect.startsWith('/login') ? redirect : '/accounts'
+}
+function LoginAlerts({ busy, error, sessionError, notice, noticeKind }: {
+  busy: boolean; error: any; sessionError: unknown; notice: string; noticeKind: string
+}) {
+  return <>
+    {!busy && !error && !sessionError && notice && <Alert tone={noticeKind === 'password_changed' || noticeKind === 'credentials_rotated' ? 'success' : 'warning'}>{notice}</Alert>}
+    {!busy && <Alert error={error || sessionError} />}
+  </>
+}
 function LoginPage() {
   const auth = useAuth(); const [search] = useSearchParams()
   const [username, setUsername] = useState('admin'); const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false); const [error, setError] = useState<any>(null)
   if (auth.checking) return <Loading label="正在确认管理会话" />
-  if (auth.session) {
-    const redirect = search.get('redirect') || '/accounts'
-    return <Navigate to={redirect.startsWith('/') && !redirect.startsWith('//') && !redirect.startsWith('/login') ? redirect : '/accounts'} replace />
-  }
+  if (auth.session) return <Navigate to={safeLoginRedirect(search.get('redirect'))} replace />
   const noticeKind = search.get('notice') || auth.sessionNotice || ''
   const notice = loginNoticeMessage({ notice: noticeKind })
   return <div className="login-page">
     <aside className="login-story"><Link to="/" className="wordmark"><span className="brand-mark"><Cloud strokeWidth={1.8} /></span>iCloudSpace</Link><div><div className="eyebrow">YOUR PRIVATE MAIL SPACE</div><h2>每一个地址，<br />都有清晰的归属。</h2><p>连接主号，管理隐私邮箱。<br />让同步、凭据与每一次操作，都有迹可循。</p><div className="login-orbit"><span><Cloud /></span><span><Mail /></span><span><ShieldCheck /></span></div></div><div className="login-footnote">iCloudSpace · 自托管邮箱管理工作台</div></aside>
-    <div className="login-form-area"><div className="login-appearance"><AppearanceMenu /></div><form className="login-form" onSubmit={async event => { event.preventDefault(); if (busy) return; setBusy(true); setError(null); try { await auth.login(username.trim(), password) } catch (failure) { setError(failure) } finally { setPassword(''); setBusy(false) } }}><div className="login-mobile-brand"><span className="brand-mark"><Cloud /></span>iCloudSpace</div><h1>欢迎回来</h1><p>登录你的 iCloudSpace 管理工作台。</p>{!busy && !error && !auth.sessionError && notice && <Alert tone={noticeKind === 'password_changed' || noticeKind === 'credentials_rotated' ? 'success' : 'warning'}>{notice}</Alert>}{!busy && <Alert error={error || auth.sessionError} />}<div className="stack"><label className="field"><span className="field-label">管理员账户</span><Input autoComplete="username" value={username} onChange={event => setUsername(event.target.value)} required disabled={busy} /></label><label className="field"><span className="field-label">密码</span><Input autoComplete="current-password" type="password" placeholder="输入管理员密码" value={password} onChange={event => setPassword(event.target.value)} required disabled={busy} /></label><Button type="submit" disabled={busy || !password || !username.trim()} loading={busy} loadingLabel="正在登录…">登录工作台<ArrowRight /></Button></div><div className="login-note"><LockKeyhole />当前实例的管理员会话</div></form></div>
+    <div className="login-form-area"><div className="login-appearance"><AppearanceMenu /></div><form className="login-form" onSubmit={async event => { event.preventDefault(); if (busy) return; setBusy(true); setError(null); try { await auth.login(username.trim(), password) } catch (failure) { setError(failure) } finally { setPassword(''); setBusy(false) } }}><div className="login-mobile-brand"><span className="brand-mark"><Cloud /></span>iCloudSpace</div><h1>欢迎回来</h1><p>登录你的 iCloudSpace 管理工作台。</p><LoginAlerts busy={busy} error={error} sessionError={auth.sessionError} notice={notice} noticeKind={noticeKind} /><div className="stack"><label className="field"><span className="field-label">管理员账户</span><Input autoComplete="username" value={username} onChange={event => setUsername(event.target.value)} required disabled={busy} /></label><label className="field"><span className="field-label">密码</span><Input autoComplete="current-password" type="password" placeholder="输入管理员密码" value={password} onChange={event => setPassword(event.target.value)} required disabled={busy} /></label><Button type="submit" disabled={busy || !password || !username.trim()} loading={busy} loadingLabel="正在登录…">登录工作台<ArrowRight /></Button></div><div className="login-note"><LockKeyhole />当前实例的管理员会话</div></form></div>
   </div>
 }
 function NotFound() { return <Empty title="页面不存在" description="这个地址可能已经变化，返回主号管理继续。" action={<Button asChild><Link to="/accounts">返回主号管理</Link></Button>} /> }

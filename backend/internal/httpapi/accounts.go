@@ -156,22 +156,31 @@ func parseAccountQuery(r *http.Request) (accounts.Filter, int, int, error) {
 		boolean := value[0] == "true"
 		filter.Enabled = &boolean
 	}
-	page, size := 1, accounts.DefaultLimit
-	if _, present := query["page"]; present {
-		parsed, err := strconv.ParseUint(query.Get("page"), 10, 31)
+	page, size, ok := accountPageSize(query)
+	if !ok {
+		return filter, 0, 0, accounts.ErrInvalid
+	}
+	return filter, page, size, nil
+}
+
+// accountPageSize parses the optional 1-based page and bounded page_size.
+func accountPageSize(query map[string][]string) (page, size int, ok bool) {
+	page, size = 1, accounts.DefaultLimit
+	if values, present := query["page"]; present {
+		parsed, err := strconv.ParseUint(values[0], 10, 31)
 		if err != nil || parsed < 1 {
-			return filter, 0, 0, accounts.ErrInvalid
+			return 0, 0, false
 		}
 		page = int(parsed)
 	}
-	if _, present := query["page_size"]; present {
-		parsed, err := strconv.ParseUint(query.Get("page_size"), 10, 16)
+	if values, present := query["page_size"]; present {
+		parsed, err := strconv.ParseUint(values[0], 10, 16)
 		if err != nil || parsed < 1 || parsed > accounts.MaximumLimit {
-			return filter, 0, 0, accounts.ErrInvalid
+			return 0, 0, false
 		}
 		size = int(parsed)
 	}
-	return filter, page, size, nil
+	return page, size, true
 }
 
 func positiveDecimal(value string) (int64, bool) {

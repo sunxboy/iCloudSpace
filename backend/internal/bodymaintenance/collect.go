@@ -2,6 +2,7 @@ package bodymaintenance
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"sync"
 
@@ -32,6 +33,108 @@ func (s *Service) proveCollection(ctx context.Context, ref Reference) error {
 	return proofs[0]
 }
 
+type collectionPublication struct {
+	source, generation               int64
+	object, owner, key, stage, state string
+}
+
+func loadCurrentObjects(ctx context.Context, tx *sql.Tx, keys []string, capacity int) (map[string]object, error) {
+	rows, e := tx.QueryContext(ctx, `SELECT `+objectColumns+objectJoin+` WHERE o.object_key=ANY($1::text[]) ORDER BY o.object_key FOR UPDATE OF o`, keys)
+	if e != nil {
+		return nil, storage(ctx)
+	}
+	current := make(map[string]object, capacity)
+	for rows.Next() {
+		o, scanErr := scanObject(rows)
+		if scanErr != nil {
+			rows.Close()
+			return nil, storage(ctx)
+		}
+		current[o.Receipt.Identity.ObjectKey] = o
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil {
+		return nil, storage(ctx)
+	}
+	return current, nil
+}
+
+func loadCollectionPublications(ctx context.Context, tx *sql.Tx, receipts []string, capacity int) (map[string]collectionPublication, error) {
+	var e error
+	publications := make(map[string]collectionPublication, capacity)
+	rows, e := tx.QueryContext(ctx, `SELECT source_id,object_key,publication_generation,owner_key,receipt_key,staging_ref,state FROM space.content_publications WHERE receipt_key=ANY($1::text[]) ORDER BY receipt_key FOR UPDATE`, receipts)
+	if e != nil {
+		return nil, storage(ctx)
+	}
+	for rows.Next() {
+		var p collectionPublication
+		if e = rows.Scan(&p.source, &p.object, &p.generation, &p.owner, &p.key, &p.stage, &p.state); e != nil {
+			rows.Close()
+			return nil, storage(ctx)
+		}
+		publications[p.key] = p
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil {
+		return nil, storage(ctx)
+	}
+	return publications, nil
+}
+
+func loadCollectionProtection(ctx context.Context, tx *sql.Tx, keys []string, capacity int) (map[string]bool, error) {
+	var e error
+	protection := make(map[string]bool, capacity)
+	rows, e := tx.QueryContext(ctx, `SELECT o.object_key,
+ EXISTS(SELECT 1 FROM space.content_publications p WHERE p.object_key=o.object_key AND p.state IN ('staged','published','sql_unknown'))
+ OR EXISTS(SELECT 1 FROM space.intake_batches b WHERE b.source_id=o.source_id AND b.state='prepared')
+ FROM space.content_objects o WHERE o.object_key=ANY($1::text[])`, keys)
+	if e != nil {
+		return nil, storage(ctx)
+	}
+	for rows.Next() {
+		var key string
+		var yes bool
+		if e = rows.Scan(&key, &yes); e != nil {
+			rows.Close()
+			return nil, storage(ctx)
+		}
+		protection[key] = yes
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil {
+		return nil, storage(ctx)
+	}
+	return protection, nil
+}
+
+func publicationMatches(p collectionPublication, ref Reference) bool {
+	r := ref.Receipt
+	return p.source == ref.SourceID && p.object == r.Identity.ObjectKey && p.generation == r.Identity.Generation && p.state == "committed" && p.owner == r.Identity.OwnerKey && p.key == r.ReceiptKey && p.stage == r.StagingRef
+}
+
+// collectionProof is the per-reference verdict: stale when the object is
+// gone or superseded, protected while a publication/protection holds it,
+// evidence on receipt mismatch, nil only for a collectable generation.
+func collectionProof(ref Reference, o object, exists bool, p collectionPublication, published, protected bool) error {
+	r := ref.Receipt
+	switch {
+	case !exists || o.SourceID != ref.SourceID:
+		return ErrStale
+	case !published || !publicationMatches(p, ref):
+		return ErrProtected
+	case o.Receipt.Version != r.Version || o.Receipt.ByteSize != r.ByteSize || o.Receipt.SHA256 != r.SHA256:
+		return ErrEvidence
+	case o.Receipt.Identity.Generation < r.Identity.Generation:
+		return ErrStale
+	case o.Receipt.Identity.Generation == r.Identity.Generation && o.State != "evicted", protected:
+		return ErrProtected
+	}
+	return nil
+}
+
 // A page shares the same source guard through this fresh SQL proof and every
 // subsequent file operation. Row locks end before file IO; the source owner
 // still cannot replace a generation between proof and collection.
@@ -56,85 +159,23 @@ func (s *Service) proveCollectionPage(ctx context.Context, refs []Reference) ([]
 	if e = s.writable(ctx, tx); e != nil {
 		return nil, e
 	}
-	rows, e := tx.QueryContext(ctx, `SELECT `+objectColumns+objectJoin+` WHERE o.object_key=ANY($1::text[]) ORDER BY o.object_key FOR UPDATE OF o`, keys)
+	current, e := loadCurrentObjects(ctx, tx, keys, len(refs))
 	if e != nil {
-		return nil, storage(ctx)
+		return nil, e
 	}
-	current := make(map[string]object, len(refs))
-	for rows.Next() {
-		o, scanErr := scanObject(rows)
-		if scanErr != nil {
-			rows.Close()
-			return nil, storage(ctx)
-		}
-		current[o.Receipt.Identity.ObjectKey] = o
-	}
-	e = rows.Err()
-	rows.Close()
+	publications, e := loadCollectionPublications(ctx, tx, receipts, len(refs))
 	if e != nil {
-		return nil, storage(ctx)
+		return nil, e
 	}
-	type publication struct {
-		source, generation               int64
-		object, owner, key, stage, state string
-	}
-	publications := make(map[string]publication, len(refs))
-	rows, e = tx.QueryContext(ctx, `SELECT source_id,object_key,publication_generation,owner_key,receipt_key,staging_ref,state FROM space.content_publications WHERE receipt_key=ANY($1::text[]) ORDER BY receipt_key FOR UPDATE`, receipts)
+	protection, e := loadCollectionProtection(ctx, tx, keys, len(refs))
 	if e != nil {
-		return nil, storage(ctx)
-	}
-	for rows.Next() {
-		var p publication
-		if e = rows.Scan(&p.source, &p.object, &p.generation, &p.owner, &p.key, &p.stage, &p.state); e != nil {
-			rows.Close()
-			return nil, storage(ctx)
-		}
-		publications[p.key] = p
-	}
-	e = rows.Err()
-	rows.Close()
-	if e != nil {
-		return nil, storage(ctx)
-	}
-	protection := make(map[string]bool, len(refs))
-	rows, e = tx.QueryContext(ctx, `SELECT o.object_key,
- EXISTS(SELECT 1 FROM space.content_publications p WHERE p.object_key=o.object_key AND p.state IN ('staged','published','sql_unknown'))
- OR EXISTS(SELECT 1 FROM space.intake_batches b WHERE b.source_id=o.source_id AND b.state='prepared')
- FROM space.content_objects o WHERE o.object_key=ANY($1::text[])`, keys)
-	if e != nil {
-		return nil, storage(ctx)
-	}
-	for rows.Next() {
-		var key string
-		var yes bool
-		if e = rows.Scan(&key, &yes); e != nil {
-			rows.Close()
-			return nil, storage(ctx)
-		}
-		protection[key] = yes
-	}
-	e = rows.Err()
-	rows.Close()
-	if e != nil {
-		return nil, storage(ctx)
+		return nil, e
 	}
 	proofs := make([]error, len(refs))
 	for i, ref := range refs {
-		r := ref.Receipt
-		o, exists := current[r.Identity.ObjectKey]
-		p, published := publications[r.ReceiptKey]
-		switch {
-		case !exists || o.SourceID != ref.SourceID:
-			proofs[i] = ErrStale
-		case !published || p.source != ref.SourceID || p.object != r.Identity.ObjectKey || p.generation != r.Identity.Generation || p.state != "committed" || p.owner != r.Identity.OwnerKey || p.key != r.ReceiptKey || p.stage != r.StagingRef:
-			proofs[i] = ErrProtected
-		case o.Receipt.Version != r.Version || o.Receipt.ByteSize != r.ByteSize || o.Receipt.SHA256 != r.SHA256:
-			proofs[i] = ErrEvidence
-		case o.Receipt.Identity.Generation < r.Identity.Generation:
-			proofs[i] = ErrStale
-		case o.Receipt.Identity.Generation == r.Identity.Generation && o.State != "evicted", protection[r.Identity.ObjectKey]:
-			proofs[i] = ErrProtected
-		}
+		o, exists := current[ref.Receipt.Identity.ObjectKey]
+		p, published := publications[ref.Receipt.ReceiptKey]
+		proofs[i] = collectionProof(ref, o, exists, p, published, protection[ref.Receipt.Identity.ObjectKey])
 	}
 	// Even a read-only proof transaction is acknowledged before physical work.
 	// Its error is not collection authority; the caller may independently retry
@@ -211,10 +252,7 @@ func (s *Service) collectProvenPage(ctx context.Context, refs []Reference, proof
 	return collected, results
 }
 
-// Group only this bounded page. Each source lease remains held after the SQL
-// proof commits until its exact file generations have been processed.
-func (s *Service) collectPage(ctx context.Context, refs []Reference) (Result, error) {
-	var result Result
+func groupCollectionRefs(refs []Reference, result *Result) map[int64][]Reference {
 	groups := make(map[int64][]Reference)
 	for _, ref := range refs {
 		if !validReference(ref) {
@@ -223,53 +261,70 @@ func (s *Service) collectPage(ctx context.Context, refs []Reference) (Result, er
 		}
 		groups[ref.SourceID] = append(groups[ref.SourceID], ref)
 	}
+	return groups
+}
+
+func tallyCollectionResults(collected []bool, results []error, result *Result) error {
+	var firstError error
+	for i, e := range results {
+		switch {
+		case e == nil:
+			if collected[i] {
+				result.Collected++
+			}
+		case errors.Is(e, ErrProtected) || errors.Is(e, ErrStale):
+			result.Protected++
+		case errors.Is(e, ErrEvidence):
+			result.Unresolved++
+		default:
+			if firstError == nil {
+				firstError = e
+			}
+		}
+	}
+	return firstError
+}
+
+// collectSourcePage proves and collects one source's page under its
+// lease, which remains held after the SQL proof commits until its exact
+// file generations have been processed.
+func (s *Service) collectSourcePage(ctx context.Context, page []Reference, result *Result) error {
+	guard, e := s.pageGuard(ctx, page[0].SourceID)
+	if errors.Is(e, ErrBusy) {
+		result.Protected += len(page)
+		return nil
+	}
+	if e != nil {
+		return e
+	}
+	defer guard.Close()
+	proofs, e := s.proveCollectionPage(ctx, page)
+	if errors.Is(e, ErrProtected) || errors.Is(e, ErrStale) {
+		result.Protected += len(page)
+		return nil
+	}
+	if e != nil {
+		return e
+	}
+	collected, results := s.collectProvenPage(ctx, page, proofs)
+	firstError := tallyCollectionResults(collected, results, result)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return firstError
+}
+
+// Group only this bounded page. Each source lease remains held after the SQL
+// proof commits until its exact file generations have been processed.
+func (s *Service) collectPage(ctx context.Context, refs []Reference) (Result, error) {
+	var result Result
+	groups := groupCollectionRefs(refs, &result)
 	for _, source := range sourceIDs(refs) {
 		page := groups[source]
 		if len(page) == 0 {
 			continue
 		}
-		guard, e := s.pageGuard(ctx, source)
-		if errors.Is(e, ErrBusy) {
-			result.Protected += len(page)
-			continue
-		}
-		if e != nil {
-			return result, e
-		}
-		e = func() error {
-			defer guard.Close()
-			proofs, e := s.proveCollectionPage(ctx, page)
-			if errors.Is(e, ErrProtected) || errors.Is(e, ErrStale) {
-				result.Protected += len(page)
-				return nil
-			}
-			if e != nil {
-				return e
-			}
-			collected, results := s.collectProvenPage(ctx, page, proofs)
-			var firstError error
-			for i, e := range results {
-				switch {
-				case e == nil:
-					if collected[i] {
-						result.Collected++
-					}
-				case errors.Is(e, ErrProtected) || errors.Is(e, ErrStale):
-					result.Protected++
-				case errors.Is(e, ErrEvidence):
-					result.Unresolved++
-				default:
-					if firstError == nil {
-						firstError = e
-					}
-				}
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return firstError
-		}()
-		if e != nil {
+		if e := s.collectSourcePage(ctx, page, &result); e != nil {
 			return result, e
 		}
 	}

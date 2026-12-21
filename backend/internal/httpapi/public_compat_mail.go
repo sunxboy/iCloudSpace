@@ -107,21 +107,8 @@ func compatibilityOTPQuery(r *http.Request) (url.Values, error) {
 func compatibilityOTPFlags(values url.Values, defaultLatest bool) (compatibilityOTPOptions, string) {
 	out := compatibilityOTPOptions{latest: defaultLatest, rawFormat: "iframe"}
 	for _, field := range []string{"latest_only", "otp_only", "raw_mail"} {
-		if !values.Has(field) {
-			continue
-		}
-		value, err := strconv.ParseBool(strings.TrimSpace(values.Get(field)))
-		if err != nil {
-			return out, field + " 必须是布尔值"
-		}
-		switch field {
-		case "latest_only":
-			out.latest = value
-			out.explicitLatest = value
-		case "otp_only":
-			out.codeOnly = value
-		case "raw_mail":
-			out.raw = value
+		if invalid := applyCompatibilityOTPBool(&out, values, field); invalid != "" {
+			return out, invalid
 		}
 	}
 	if out.raw && out.codeOnly {
@@ -138,6 +125,29 @@ func compatibilityOTPFlags(values url.Values, defaultLatest bool) (compatibility
 	}
 	return out, ""
 }
+
+// applyCompatibilityOTPBool folds one optional boolean OTP flag into out,
+// returning the validation message when the value is not a boolean.
+func applyCompatibilityOTPBool(out *compatibilityOTPOptions, values url.Values, field string) string {
+	if !values.Has(field) {
+		return ""
+	}
+	value, err := strconv.ParseBool(strings.TrimSpace(values.Get(field)))
+	if err != nil {
+		return field + " 必须是布尔值"
+	}
+	switch field {
+	case "latest_only":
+		out.latest = value
+		out.explicitLatest = value
+	case "otp_only":
+		out.codeOnly = value
+	case "raw_mail":
+		out.raw = value
+	}
+	return ""
+}
+
 func (a *MailAccess) compatibilityOTPLease(r *http.Request, values url.Values, purpose addressauth.Purpose) (*addressauth.Lease, error) {
 	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
 		key, ok := compatibilityBearer(r, true)
@@ -333,6 +343,14 @@ func (a *MailAccess) compatibilityRecent(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	message := snapshot.Message
+	snippet, sent := compatibilityRecentSnippet(message)
+	location, _ := time.LoadLocation(settings.Timezone)
+	compatibilityJSON(w, 200, map[string]any{"data": map[string]string{"address": lease.Identity().Email, "subject": message.Metadata.Subject, "snippet": snippet, "sent_at": time.Unix(0, sent).In(location).Format(time.RFC3339)}})
+}
+
+// compatibilityRecentSnippet derives the one-line snippet (HTML fallback
+// when no text) and the display instant (sent time when known).
+func compatibilityRecentSnippet(message mailview.Message) (string, int64) {
 	snippet := message.Text
 	if strings.TrimSpace(snippet) == "" {
 		snippet, _ = content.TextFromHTML(message.HTML, mailview.DefaultLimits().BodyBytes)
@@ -342,8 +360,7 @@ func (a *MailAccess) compatibilityRecent(w http.ResponseWriter, r *http.Request)
 	if message.Metadata.SentAt != nil && *message.Metadata.SentAt != 0 {
 		sent = *message.Metadata.SentAt
 	}
-	location, _ := time.LoadLocation(settings.Timezone)
-	compatibilityJSON(w, 200, map[string]any{"data": map[string]string{"address": lease.Identity().Email, "subject": message.Metadata.Subject, "snippet": snippet, "sent_at": time.Unix(0, sent).In(location).Format(time.RFC3339)}})
+	return snippet, sent
 }
 
 func (a *MailAccess) compatibilityRaw(w http.ResponseWriter, r *http.Request, lease *addressauth.Lease, latest bool, format string, settings mailview.PublicSettings) {
@@ -371,40 +388,7 @@ func (a *MailAccess) compatibilityRaw(w http.ResponseWriter, r *http.Request, le
 				io.WriteString(w, `</body></html>`)
 				return
 			}
-			subject := strings.TrimSpace(message.Metadata.Subject)
-			if subject == "" {
-				subject = "（无主题）"
-			}
-			fmt.Fprintf(w, `<article><h2>%s</h2>`, html.EscapeString(subject))
-			for _, field := range []struct {
-				label string
-				items []mailview.Mailbox
-			}{{"发件人", message.Metadata.From}, {"收件人", message.Metadata.To}} {
-				if len(field.items) == 0 {
-					continue
-				}
-				values := make([]string, 0, len(field.items))
-				for _, mailbox := range field.items {
-					value := mailbox.Address
-					if mailbox.Name != "" {
-						value = mailbox.Name + " <" + value + ">"
-					}
-					values = append(values, value)
-				}
-				fmt.Fprintf(w, `<div><small>%s：%s</small></div>`, field.label, html.EscapeString(strings.Join(values, ", ")))
-			}
-			fmt.Fprintf(w, `<small>接收时间：%s</small>`, html.EscapeString(time.Unix(0, message.Metadata.ReceivedAt).In(location).Format(time.RFC3339)))
-			if format == "html" {
-				// RawMessage renders through the shared content sanitizer, including
-				// escaped plain-text fallback. Never interpolate stored HTML here.
-				fmt.Fprintf(w, `<div class="mail-body">%s</div>`, message.HTML)
-			} else {
-				fmt.Fprintf(w, `<iframe sandbox="" referrerpolicy="no-referrer" title="邮件正文" srcdoc="%s"></iframe>`, html.EscapeString(message.HTML))
-			}
-			if !message.BodyComplete || message.Metadata.DeclaredBodyTruncated {
-				io.WriteString(w, `<p>邮件正文已按服务端大小限制截断。</p>`)
-			}
-			io.WriteString(w, `</article>`)
+			writeCompatibilityRawArticle(w, message, format, location)
 			count++
 			if flusher, ok := w.(http.Flusher); ok {
 				flusher.Flush()
@@ -431,4 +415,42 @@ func (a *MailAccess) compatibilityRaw(w http.ResponseWriter, r *http.Request, le
 	}
 	io.WriteString(w, `</body></html>`)
 	w.Header().Set("X-iCloudSpace-Stream-Status", "complete")
+}
+
+// writeCompatibilityRawArticle renders one raw-mail article. RawMessage
+// renders through the shared content sanitizer, including escaped plain-text
+// fallback; stored HTML is never interpolated unsanitized here.
+func writeCompatibilityRawArticle(w http.ResponseWriter, message mailview.Message, format string, location *time.Location) {
+	subject := strings.TrimSpace(message.Metadata.Subject)
+	if subject == "" {
+		subject = "（无主题）"
+	}
+	fmt.Fprintf(w, `<article><h2>%s</h2>`, html.EscapeString(subject))
+	for _, field := range []struct {
+		label string
+		items []mailview.Mailbox
+	}{{"发件人", message.Metadata.From}, {"收件人", message.Metadata.To}} {
+		if len(field.items) == 0 {
+			continue
+		}
+		values := make([]string, 0, len(field.items))
+		for _, mailbox := range field.items {
+			value := mailbox.Address
+			if mailbox.Name != "" {
+				value = mailbox.Name + " <" + value + ">"
+			}
+			values = append(values, value)
+		}
+		fmt.Fprintf(w, `<div><small>%s：%s</small></div>`, field.label, html.EscapeString(strings.Join(values, ", ")))
+	}
+	fmt.Fprintf(w, `<small>接收时间：%s</small>`, html.EscapeString(time.Unix(0, message.Metadata.ReceivedAt).In(location).Format(time.RFC3339)))
+	if format == "html" {
+		fmt.Fprintf(w, `<div class="mail-body">%s</div>`, message.HTML)
+	} else {
+		fmt.Fprintf(w, `<iframe sandbox="" referrerpolicy="no-referrer" title="邮件正文" srcdoc="%s"></iframe>`, html.EscapeString(message.HTML))
+	}
+	if !message.BodyComplete || message.Metadata.DeclaredBodyTruncated {
+		io.WriteString(w, `<p>邮件正文已按服务端大小限制截断。</p>`)
+	}
+	io.WriteString(w, `</article>`)
 }

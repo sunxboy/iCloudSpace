@@ -408,16 +408,34 @@ func diagnose(operation string, response exchangeResult, mutation bool) error {
 		ErrorReason   string            `json:"errorReason"`
 	}
 	_ = json.Unmarshal(response.body, &verdict)
-	rejected := (verdict.Success != nil && !*verdict.Success) || len(verdict.ServiceErrors) > 0 || verdict.ErrorMessage != "" || verdict.ErrorReason != "" || (len(verdict.Error) > 0 && string(verdict.Error) != "null" && string(verdict.Error) != "false" && string(verdict.Error) != "0" && string(verdict.Error) != `""`)
-	if response.status >= 200 && response.status < 300 && (code == "" || code == "0") && !rejected {
+	if response.status >= 200 && response.status < 300 && (code == "" || code == "0") && !verdictRejected(verdict.Success, verdict.ServiceErrors, verdict.Error, verdict.ErrorMessage, verdict.ErrorReason) {
 		return nil
 	}
-	kind := AppleRejected
-	switch response.status {
-	case http.StatusUnauthorized, http.StatusForbidden, 421, 450:
-		kind = AuthenticationRequired
-	case http.StatusTooManyRequests:
-		kind = RateLimited
+	return &Error{Kind: diagnoseKind(response.status), Operation: operation, Status: response.status, Code: code, Unknown: mutation && response.status >= 500, RetryAfter: retryAfter(response.header.Get("Retry-After"), time.Now())}
+}
+
+// verdictRejected reports whether the decoded Apple verdict body itself
+// carries an explicit rejection, independent of the HTTP status.
+func verdictRejected(success *bool, serviceErrors []json.RawMessage, rawError json.RawMessage, errorMessage, errorReason string) bool {
+	if success != nil && !*success {
+		return true
 	}
-	return &Error{Kind: kind, Operation: operation, Status: response.status, Code: code, Unknown: mutation && response.status >= 500, RetryAfter: retryAfter(response.header.Get("Retry-After"), time.Now())}
+	if len(serviceErrors) > 0 || errorMessage != "" || errorReason != "" {
+		return true
+	}
+	switch string(rawError) {
+	case "", "null", "false", "0", `""`:
+		return false
+	}
+	return true
+}
+
+func diagnoseKind(status int) ErrorKind {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden, 421, 450:
+		return AuthenticationRequired
+	case http.StatusTooManyRequests:
+		return RateLimited
+	}
+	return AppleRejected
 }
